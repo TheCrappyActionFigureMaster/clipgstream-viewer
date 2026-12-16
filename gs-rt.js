@@ -52,7 +52,7 @@ const MSG = {
     'Check <code>chrome://gpu</code>. On Linux, launch Chrome with:<br>' + CHROME_FLAGS],
   'software': ['WebGPU is running on a software renderer',
     'The browser picked a CPU emulation of WebGPU (SwiftShader) instead of your graphics card, so decoding would take minutes per frame.<br><br>' +
-    'On Linux + NVIDIA, launch Chrome with:<br>' + CHROME_FLAGS + '<br>then check that <code>chrome://gpu</code> reports WebGPU as <i>Hardware accelerated</i>.'],
+    'On Linux + NVIDIA, launch Chrome with:<br>' + CHROME_FLAGS + '<br>then go back to this page.'],
 };
 
 const trimUrl = (u) => (u || '').replace(/\/+$/, '');
@@ -364,7 +364,7 @@ async function boot() {
   const entry = list.find(d => trimUrl(d.url) === DATA) || {};
   const start = () => main(DATA, probe, entry).catch(e => { log('Error: ' + e.message); console.error(e);
     showMessage('Could not load the dataset', `${esc(e.message)}<br><br>Data URL: <code>${esc(DATA)}</code>`); });
-  if (probe.software) { showMessage(...MSG.software, [{ label: 'Continue anyway', onClick: start }]); return; }
+  if (probe.software) { showMessage(...MSG.software); return; }
   start();
 }
 boot();
