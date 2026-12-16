@@ -121,8 +121,6 @@ Each stage below lists what it does and how the data is prepared for the browser
 
 ### 1. Trained model (ClipGStream)
 
-<sub>
-
 - **Clips.** The sequence is split into clips of `clip_size` frames (10 in the demo, 17 clips = 170 frames).
 - **Reference clip.** Learns the full set of **anchors** (149,679 in the demo). Every later clip reuses them.
 - **Source clips.** Store only the **residual anchors** they add (up to ~42k per clip in the demo) and their own motion field.
@@ -144,11 +142,7 @@ Each stage below lists what it does and how the data is prepared for the browser
   | cov | 128 → 256 → 35 | 3 scale + 4 rotation (quaternion) per Gaussian |
   | offset | 128 → 512 → 15 | xyz offset from the anchor per Gaussian |
 
-</sub>
-
 ### 2. Export: PyTorch / tiny-cuda-nn → plain GPU buffers
-
-<sub>
 
 - Done once, offline, by an exporter in the training code (needs CUDA; not part of this repo).
 - **Hash grid table:**
@@ -165,22 +159,14 @@ Each stage below lists what it does and how the data is prepared for the browser
 - **Base sharing:** the reference anchors are written once to `base/`; each clip folder holds only its residual anchors.
 - **`manifest.json`:** records the clips, file names, hash-grid levels and bounds, and MLP sizes. The decode-MLP shader is generated from these numbers.
 
-</sub>
-
 ### 3. Packaging (`tools/make_web_demo.py`)
-
-<sub>
 
 - Copies only the files the viewer fetches, and can trim to the first N clips.
 - Adds `title`, `frames`, `fps`, `total_bytes` (for the progress bar) and the data license to the manifest.
 - Checks that every file is below GitHub's 100 MB limit, and prints the `datasets.json` entry.
 - Demo result: 88 files, 262 MB, about 15 MB per clip.
 
-</sub>
-
 ### 4. Startup and streaming (`gs-rt.js`)
-
-<sub>
 
 - **GPU check first.** Asks for a WebGPU adapter before any download. If there is none, or it is the software SwiftShader adapter, the page shows the per-OS instructions above and stops.
 - **Dataset.** Reads `datasets.json` (default dataset, initial camera) and then the dataset's `manifest.json`.
@@ -188,13 +174,9 @@ Each stage below lists what it does and how the data is prepared for the browser
 - **Clip by clip.** Downloads one clip at a time. The base and decode MLPs are downloaded once and reused for every clip.
 - **Early start.** Playback begins after the first frame is decoded; the remaining clips stream in the background.
 
-</sub>
-
 ### 5. Neural decoding on the GPU (`decoder.js`, WGSL compute)
 
 The decoder runs the whole network for every frame; only a 4-byte survivor count is read back to the CPU.
-
-<sub>
 
 - **Pass 1: hash grid, one thread per anchor.**
   - Position is normalised to the scene bounding box; time `t` is the frame's position inside its clip.
@@ -221,13 +203,9 @@ The decoder runs the whole network for every frame; only a 4-byte survivor count
 - **Cost.** Measured on an RTX 5090: about **5–6 ms** per frame, ~850k Gaussians per frame. The full demo keeps ~5 GB of decoded frames on the GPU.
 - **Decode once.** The output does not depend on the camera, so each frame is decoded only once. The clip's weights are freed after its 10 frames are decoded.
 
-</sub>
-
 ### 6. Rendering (`renderer.js`)
 
 Runs every screen refresh.
-
-<sub>
 
 - **Depth sort:**
   - each Gaussian's view depth is quantised into 65,536 bins;
@@ -241,17 +219,11 @@ Runs every screen refresh.
   - the fragment shader computes α = opacity · exp(−½ r²);
   - premultiplied colours are blended back to front.
 
-</sub>
-
 ### 7. Playback
-
-<sub>
 
 - Frames advance at the chosen fps from the decoded GPU buffers; the timeline seeks to any decoded frame.
 - **Cross-clip crossfade.** At a clip boundary the clip's Gaussian set changes. To hide the jump, two frames are rendered to offscreen textures and mixed linearly in image space (`?fade=N`, default 1 frame on each side).
 - **Memory limit.** If decoded frames reach the GPU memory budget, or the GPU runs out of memory, loading stops cleanly and the loaded part loops.
-
-</sub>
 
 ---
 
