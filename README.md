@@ -218,8 +218,9 @@ dataset and prints its `datasets.json` entry.
 | `main` | the viewer (`index.html`, `gs-rt.js`, `decoder.js`, `renderer.js`, `datasets.json`), `tools/make_web_demo.py` and the Pages workflow |
 | `demo-data` | the demo dataset (`KF_demo/`), deployed to `data/` on GitHub Pages |
 
-Deploying: enable Pages once in *Settings → Pages → Source: GitHub Actions*, push `demo-data` first, then `main`
-(the workflow checks out both). After updating the data,
+Deploying: push `main` first (the first branch pushed to an empty repository becomes its default branch, and only
+the default branch may deploy to Pages), then `demo-data`. Set *Settings → Pages → Source* to **GitHub Actions**
+(not "Deploy from a branch") and run the workflow, which checks out both branches. After updating the data,
 re-run the *Deploy to GitHub Pages* workflow from the Actions tab. Replace the `demo-data` commit
 (amend + force-push) instead of stacking new ones, so the repository does not grow with old copies.
 
