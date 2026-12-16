@@ -1,55 +1,120 @@
 # ClipGStream WebGPU Viewer
 
-**▶ Live demo: https://thecrappyactionfiguremaster.github.io/clipgstream-viewer/**
+A zero-dependency, **all-WebGPU** real-time player for dynamic 4D Gaussian Splatting scenes from [ClipGStream](https://github.com/liangjie1999/ClipGStream) (CVPR 2026).
 
-A zero-dependency, **all-WebGPU** real-time player for streamable dynamic **4D Gaussian Splatting**
-produced by [ClipGStream](https://github.com/liangjie1999/ClipGStream) (CVPR 2026).
-Decoding (4D hash grid + MLPs), depth sorting and rasterization all run on the GPU — no CPU readback,
-no WASM, no third-party libraries.
+### ▶ [Open the live demo](https://thecrappyactionfiguremaster.github.io/clipgstream-viewer/)
 
-The demo streams a 170-frame Kung Fu sequence (262 MB) and starts playing as soon as the first frame is decoded.
+The demo streams a 170-frame Kung Fu sequence (262 MB). It starts playing as soon as the first frame is decoded, while the rest keeps downloading.
+
+Decoding (4D hash grid + MLPs), depth sorting and rasterization all run on the GPU. There is no CPU readback, no WASM and no third-party library.
+
+---
+
+## What you're looking at
+
+**Gaussian Splatting.** The scene is made of a large number of small, soft, coloured 3D blobs called *Gaussians*. Each one has a position, a size, an orientation, a colour and an opacity. To draw a frame, the blobs are sorted by depth and blended onto the screen from back to front. The result looks like a photo, and you can view it from any angle.
+
+**4D (dynamic).** A static scene has one set of Gaussians. A *dynamic* scene, here a person doing Kung Fu, needs a different set for every moment. Time is the fourth dimension.
+
+**Clips, like video compression.** Storing a full set of Gaussians for every frame would be far too large to stream. ClipGStream borrows the *group of pictures* (GOP) idea from video codecs: the sequence is cut into short **clips** of `clip_size` frames (10 in the demo).
+
+| | Video analogy | What it stores |
+|---|---|---|
+| **Reference clip** | Key frame (I-frame) | The **full** set of *anchors*, reused by every later clip, plus its own motion field |
+| **Source clips** | Difference frames (P-frames) | Only the **residual** anchors it adds on top of the reference, plus its own motion field |
+
+Neighbouring frames barely change, so storing only the differences keeps each clip to about **15 MB**. That is what makes streaming possible.
+
+**Anchors → Gaussians, on your GPU.** The files don't contain Gaussians. They contain **anchors** (3D points, each with a learned feature vector) and small neural networks:
+
+- a **motion field** (a 4D hash grid over x, y, z, t, followed by a tiny MLP) tells each anchor how it changes at a given time;
+- four shared **decode MLPs** turn each anchor into a handful of Gaussians.
+
+The browser runs these networks on the GPU, once per frame, and then renders the resulting Gaussians in real time.
+
+---
 
 ## Requirements
 
-- A desktop browser with **WebGPU** on a real GPU: Chrome / Edge 113+ on Windows, macOS or ChromeOS.
-  On Linux, WebGPU usually has to be enabled with the flags below. Other browsers with WebGPU may work but are untested.
-- A discrete GPU is recommended. The full demo keeps about 5 GB of decoded frames in GPU memory.
-  The default budget is 8 GB on discrete GPUs, half the system RAM (up to 4 GB) on Apple Silicon and 1.5 GB on
-  other integrated GPUs; when it is reached the viewer plays a shorter loop (override with `?budget=GB`).
-- Phones and tablets are not supported.
+| | |
+|---|---|
+| **Browser** | A desktop browser with WebGPU on a real GPU: Chrome / Edge 113+ on Windows, macOS or ChromeOS, or Safari 26+. On Linux, WebGPU usually has to be turned on with flags ([see below](#turning-on-webgpu)). Other browsers with WebGPU may work but are untested. |
+| **GPU** | A discrete GPU is recommended. The full demo keeps about **5 GB** of decoded frames in GPU memory. |
+| **Device** | Desktop or laptop. Phones and tablets are not supported. |
+
+**GPU memory budget.** When the budget is reached, the viewer plays a shorter loop. Override it with `?budget=GB`.
+
+| GPU | Default budget |
+|---|---|
+| Discrete | 8 GB |
+| Apple Silicon | Half the system RAM, up to 4 GB |
+| Other integrated | 1.5 GB |
 
 ### Turning on WebGPU
 
-The viewer checks for a hardware WebGPU adapter before downloading anything and shows these steps if it finds none.
+The viewer checks for a hardware WebGPU adapter before downloading anything. If it finds none, it shows these steps.
 
-- **Windows** — Chrome or Edge 113+ (on by default). Update the graphics driver and keep
-  *Settings → System → Use graphics acceleration when available* on. On laptops with two GPUs, set the browser to
-  *High performance* in Windows *Settings → System → Display → Graphics*. If it still fails, enable
-  `chrome://flags/#ignore-gpu-blocklist` (Edge: `edge://flags`) and restart the browser.
-- **macOS** — Chrome or Edge 113+, or Safari 26 and later (on by default). In older Safari versions enable
-  *Develop → Feature Flags → WebGPU* (turn on the Develop menu in *Settings → Advanced*).
-- **Linux** — Chrome often blocklists the GPU and silently falls back to a software WebGPU (SwiftShader), which is
-  thousands of times slower. Quit Chrome completely and start it with
+<details open>
+<summary><b>Windows</b></summary>
 
-  ```bash
-  google-chrome --ignore-gpu-blocklist --enable-features=Vulkan
-  ```
+Chrome or Edge 113+ has WebGPU on by default.
 
-  (NVIDIA: use the proprietary driver). `chrome://gpu` should then report WebGPU as *Hardware accelerated*.
+1. Update the graphics driver.
+2. Keep *Settings → System → Use graphics acceleration when available* on.
+3. On laptops with two GPUs, set the browser to *High performance* in Windows *Settings → System → Display → Graphics*.
+4. If it still fails, enable `chrome://flags/#ignore-gpu-blocklist` (Edge: `edge://flags`) and restart the browser.
+
+</details>
+
+<details open>
+<summary><b>macOS</b></summary>
+
+Chrome or Edge 113+, or Safari 26 and later, have WebGPU on by default.
+
+In older Safari versions, enable *Develop → Feature Flags → WebGPU*. To show the Develop menu, turn it on in *Settings → Advanced*.
+
+</details>
+
+<details open>
+<summary><b>Linux</b></summary>
+
+Chrome often blocklists the GPU and silently falls back to a software WebGPU (SwiftShader), which is thousands of times slower. Quit Chrome completely and start it with:
+
+```bash
+google-chrome --ignore-gpu-blocklist --enable-features=Vulkan
+```
+
+On NVIDIA, use the proprietary driver. `chrome://gpu` should then report WebGPU as *Hardware accelerated*.
+
+</details>
+
+---
 
 ## Controls
 
 | Input | Action |
 |---|---|
-| left drag | orbit |
-| right drag / shift + drag | pan |
-| wheel / trackpad pinch | zoom |
-| space, ⏸ | play / pause |
-| timeline | seek |
+| Left drag | Orbit |
+| Right drag / Shift + drag | Pan |
+| Wheel / trackpad pinch | Zoom |
+| Space, ⏸ | Play / pause |
+| Timeline | Seek |
 
-URL parameters: `data=<url>` (dataset folder, may be another origin with CORS), `gframes=0-49,100-119`
-(global frames to play), `fps=24`, `budget=8` (GB of GPU memory for decoded frames), `keep=0.05`
-(opacity threshold), `fade=1` (cross-clip crossfade half-window in frames, `0` = off), `#cam=…` (initial view).
+The current view is kept in the URL (`#cam=…`), so you can share a link to a specific view.
+
+### URL parameters
+
+| Parameter | Example | Meaning |
+|---|---|---|
+| `data` | `data=<url>` | Dataset folder. Can be on another origin if it allows CORS. |
+| `gframes` | `gframes=0-49,100-119` | Global frames to play |
+| `fps` | `fps=24` | Playback rate |
+| `budget` | `budget=8` | GB of GPU memory for decoded frames |
+| `keep` | `keep=0.05` | Opacity threshold: fainter Gaussians are dropped (default `0.05`) |
+| `fade` | `fade=1` | Cross-clip crossfade half-window, in frames (default `1`, `0` = off) |
+| `#cam` | `#cam=az,el,radius,cx,cy,cz` | Initial view |
+
+---
 
 ## Run locally
 
@@ -62,63 +127,55 @@ python -m http.server 8080     # any static file server works
 # open http://localhost:8080/
 ```
 
-Datasets are listed in `datasets.json`; on `python -m http.server` any extra folder under `data/` is listed too.
-Each entry: `{"name", "url", "size_mb", "fps", "default", "camera": [az, el, radius, cx, cy, cz]}` —
-`size_mb` is shown in the picker, `fps` is the default playback rate, `camera` the initial view
-(copy it from the `#cam=` part of the URL after framing the scene).
+Datasets are listed in `datasets.json`. With `python -m http.server`, any extra folder under `data/` is listed too. Each entry has these fields:
+
+```text
+{"name", "url", "size_mb", "fps", "default", "camera": [az, el, radius, cx, cy, cz]}
+```
+
+| Field | Meaning |
+|---|---|
+| `size_mb` | Size shown in the picker |
+| `fps` | Default playback rate |
+| `camera` | Initial view. Frame the scene, then copy the `#cam=` part of the URL. |
 
 ---
 
-## How it works — from video to the browser
+## How it works
 
-Each step in one paragraph; details follow in the sections below.
+```mermaid
+flowchart LR
+    subgraph Offline
+      A["1 · Train"] --> B["2 · Export"] --> C["3 · Pack"]
+    end
+    subgraph "In the browser (WebGPU)"
+      D["4 · Stream"] --> E["5 · Decode"] --> F["6 · Render"] --> G["7 · Play"]
+    end
+    C --> D
+```
 
-1. **Train (ClipGStream, CUDA).** Multi-view video of a dynamic scene is cut into short *clips* of
-   `clip_size` frames (10 here). The first clip is the **reference**: a full set of *anchors* (3D points with a
-   learned static feature) that every later clip reuses. Each later **source clip** only adds the anchors it
-   needs (a residual) and learns its own motion field — a 4D (x, y, z, t) multi-resolution hash grid followed by
-   a tiny MLP. Four shared *decode MLPs* turn an anchor's features into Gaussians. This is the GOP idea from
-   video coding: one key frame, then cheap differences.
+1. **Train** (ClipGStream, CUDA). Multi-view video is cut into clips of `clip_size` frames (10 here). The reference clip learns the full set of anchors. Each source clip adds only the anchors it needs and learns its own motion field. Four shared decode MLPs turn anchor features into Gaussians.
 
-2. **Export (exporter in the training repo, CUDA — not part of this repo).** The trained PyTorch /
-   tiny-cuda-nn model is converted into plain binary arrays a browser can upload to the GPU: anchors as f32,
-   static features and scales as f16, each clip's hash-grid table as f16, the fused motion-MLP weights
-   (un-swizzled from tiny-cuda-nn's tensor-core layout into ordinary matrices) and the decode MLPs
-   (transposed for coalesced GPU reads). The reference anchors are written once to `base/`; `manifest.json`
-   records every dimension the shaders need.
+2. **Export** (exporter in the training repo, not part of this repo). The PyTorch / tiny-cuda-nn model becomes plain binary arrays the browser can upload to the GPU:
+   - anchors as f32; static features, scales and each clip's hash-grid table as f16;
+   - the fused motion-MLP weights, un-swizzled from tiny-cuda-nn's tensor-core layout into ordinary matrices;
+   - the decode MLPs, transposed for coalesced GPU reads.
 
-3. **Pack (`tools/make_web_demo.py`).** Keeps only the files the viewer fetches, optionally trims to the first
-   N clips, and adds the title, frame count, total size (for the progress bar) and the data license.
+   The reference anchors are written once to `base/`. `manifest.json` records every dimension the shaders need.
 
-4. **Stream.** The page checks for a hardware WebGPU adapter before downloading anything, reads
-   `datasets.json` and the dataset's `manifest.json`, then downloads one clip at a time (~13 MB each); the shared
-   base and decode MLPs are fetched only once.
+3. **Pack** (`tools/make_web_demo.py`). Keeps only the files the viewer fetches and can trim to the first N clips. Adds the title, frame count, total size (for the progress bar) and the data license.
 
-5. **Decode on the GPU (`decoder.js`).** For every frame of a clip, WGSL compute shaders evaluate, per anchor:
-   hash-grid lookup at (position, time) → motion MLP → motion feature; concatenated with the static feature it
-   goes through the four decode MLPs, which output `n_offsets` Gaussians per anchor (offset, scale, rotation,
-   colour, opacity). Transparent Gaussians are dropped and the rest are compacted and packed to f16 in a
-   per-frame GPU buffer. Decoding does not depend on the camera, so each frame is decoded once; the clip's
-   network weights are then freed.
+4. **Stream.** After the GPU check, the page reads `datasets.json` and the dataset's `manifest.json`, then downloads one clip at a time (~15 MB each). The shared base and decode MLPs are fetched only once.
 
-6. **Render (`renderer.js`).** Every screen refresh, the current frame's Gaussians are depth-sorted on the GPU
-   (counting sort) and drawn as screen-space ellipses (EWA projection of each 3D Gaussian), blended back to front.
+5. **Decode** (`decoder.js`, WGSL compute). For every frame of a clip, each anchor goes through:
+   - a hash-grid lookup at (position, time), then the motion MLP, giving a motion feature;
+   - joined with the static feature, the four decode MLPs, which output `n_offsets` Gaussians per anchor (offset, scale, rotation, colour, opacity).
 
-7. **Play (`gs-rt.js`).** Playback starts after the first decoded frame while later clips keep streaming.
-   At clip boundaries two frames are rendered and cross-faded to hide the switch between clips' Gaussian sets.
+   Transparent Gaussians are dropped. The rest are compacted and packed to f16 in a per-frame GPU buffer. Decoding does not depend on the camera, so each frame is decoded only once. The clip's network weights are then freed.
 
----
+6. **Render** (`renderer.js`). On every screen refresh, the current frame's Gaussians are depth-sorted on the GPU (counting sort), drawn as screen-space ellipses (EWA projection of each 3D Gaussian) and blended back to front.
 
-## Core idea: GOP-style compression
-
-The dynamic (4D) Gaussian field is cut into **clips (GOPs, `clip_size` frames each)**, encoded like a video codec:
-
-| | Analogy | Stores |
-|---|---|---|
-| **reference clip** (first of each range) | video I-frame | **full** anchors (frozen, the base for every source clip) + its own dynamic field |
-| **source clips** (the rest) | video P-frame | only the **residual anchors** relative to the reference + its own dynamic field |
-
-Adjacent frames barely change, so storing only residuals keeps files small — this is what makes streaming feasible.
+7. **Play** (`gs-rt.js`). Playback starts after the first decoded frame while later clips keep streaming. At clip boundaries, two frames are rendered and cross-faded to hide the switch between the clips' Gaussian sets.
 
 ---
 
@@ -126,7 +183,7 @@ Adjacent frames barely change, so storing only residuals keeps files small — t
 
 ```
 data/<name>/
-  manifest.json          # index + architecture params (see below)
+  manifest.json          # index + architecture params
   base/                  # reference anchors, shared across all clips (stored once)
     anchor.f32  feat.f16  scaling.f16
   clip000/ clip001/ ...  # per clip
@@ -136,108 +193,14 @@ data/<name>/
   LICENSE                # data license
 ```
 
-### What `manifest.json` is
-
-The viewer's **single index + architecture spec**. The browser reads *only this* (never a Python config). It contains:
-- `version` — export timestamp, used for cache-busting
-- `clip_size`, `n_offsets`
-- `base` — `{dir, n_anchors}`, the shared reference info
-- `decode_dims` / `fused_dims` — the input/output dims of each MLP (used to configure the WGSL kernels)
-- `clips[]` — for each clip `{id, n_anchors, dir, hashgrid dims, files}`
-- optional: `title`, `frames`, `fps` (default playback rate), `total_bytes` (for the progress bar), `license`, `audio`
-
-In other words: *what clips exist, where they are, and how to decode them* all live in the manifest, so selecting a dataset only needs one fetch.
+`manifest.json` is the only file the browser reads to understand a dataset: which clips exist, where they are, and the network dimensions needed to decode them.
 
 ---
-
-## Runtime pipeline (`gs-rt.js`)
-
-1. **List datasets** — read `datasets.json` (plus, on a local dev server, any extra folders in the `./data/` directory listing).
-2. **Load `manifest.json`** → know every clip and the architecture.
-3. **Create one shared WebGPU device** (key: not one per clip).
-4. **Stream + decode per clip** — download a clip, decode every frame of it into a **GPU buffer**, then `destroy` that clip's params (keep only the frame buffers). Bounded by a VRAM budget.
-5. **Playback starts after the first decoded frame** — each decoded frame is sorted + splatted in real time while later clips keep streaming in.
-
-### Decode (`decoder.js`, WGSL compute)
-
-```
-pass1  hashgrid(anchor xyz, time t) → g[64]      # query the 4D spacetime hash grid
-       fused MLP(g)                 → dy[64]      # dynamic feature delta
-       feat = cat(static_feat[64], dy[64]) = 128
-        ├ opacity MLP 128→256→n_offsets  + Sigmoid
-        ├ color   MLP 128→256→3K         + Sigmoid
-        ├ cov     MLP 128→256→7K
-        └ offset  MLP 128→512→3K
-assemble: xyz = anchor + offset·scaling;  rot = normalize(quat);  keep opacity > 0
-```
-
-Decode is **view-independent** → each frame is decoded once into a buffer, then reused for playback.
-
-### Render (`renderer.js`, EWA splatting)
-
-```
-Σ_world = R·diag(s²)·Rᵀ
-Σ_cam   = Rv·Σ_world·Rvᵀ
-Σ_2d    = J·Σ_cam·Jᵀ         # J = projection Jacobian
-→ eigen-decompose Σ_2d → major/minor axes → oriented quad
-→ GPU counting sort by depth (65536 bins: histogram → prefix-sum → scatter) for back-to-front
-→ fragment: α = opacity·exp(-0.5·r²);  premultiplied blending
-```
-
----
-
-## Why it's fast (optimizations)
-
-1. **All-GPU, zero readback** — decode + sort + raster all stay on the GPU; `decodeToGPU` returns buffers, never reads back to the CPU.
-2. **Fused MLP kernel** — one WGSL kernel keeps each layer's activations in **registers** (one thread per anchor), vs a general engine (onnxruntime) that materializes every `[N,H]` intermediate in VRAM and shuffles it (memory-bound). **Decode: 315 s (onnx WebGPU) → ~50 ms (fused GPU).**
-3. **B=4 workgroup coarsening** — one workgroup (128 threads) handles 4 anchors; weights are read from L2 **once** and shared across the 4 → amortizes weight bandwidth (73 ms → ~50 ms).
-4. **f16 assets** — hashgrid / feat / scaling stored as f16 → half the download and half the VRAM.
-5. **Base sharing** — reference anchors are identical across clips → stored once in `base/`; source clips store only residuals.
-6. **View-independent pre-decode** — decode doesn't depend on the camera → pre-decode all frames into GPU buffers once; playback just re-renders → real-time **> 24 fps**.
-7. **Transposed / coalesced weights** — decode-MLP weights are transposed for coalesced GPU access.
-8. **Cache-busting** — `manifest.version` → `?v=` on every asset URL → a re-deploy is always fresh, never a stale cache.
-9. **Graceful OOM** — VRAM budget + `pushErrorScope('out-of-memory')` → multi-clip out-of-memory stops pre-decoding gracefully instead of crashing.
-10. **Percentile framing** — the initial camera is framed from the 1–99th percentile of anchor bounds → ignores outlier Gaussians for stable auto-framing.
-11. **Shared-file memoization** — `base/` and `decode_mlps.bin` are downloaded once and reused by every clip.
-
----
-
-## Viewer features
-
-- Plays the default dataset on open; dataset picker, frame-range selection (empty = all clips), fps control
-- Play / pause / restart, timeline seek (in frame units)
-- Left-drag orbit, right-drag / shift-drag pan, wheel / pinch zoom, space = play/pause
-- The current view is kept in the URL (`#cam=az,el,radius,cx,cy,cz`) so a view can be shared
-- **Cross-clip crossfade** — at clip boundaries both clips render fully to offscreen textures and blend linearly in image space over a small window (`?fade=N`, default 1 frame each side), hiding the Gaussian-set switch without luminance dips (`0` disables; larger N = softer but ghosts fast motion)
-- Optional synced audio (`manifest.audio`)
-- GPU check before any download: clear messages when WebGPU is missing, the GPU is blocklisted, or Chrome fell back to software SwiftShader
-
----
-
-## Producing data (export)
-
-Datasets come from the ClipGStream training code plus an exporter (steps 1–2 above). Exporting needs the trained
-model, PyTorch, tiny-cuda-nn and a CUDA GPU, so it is not part of this repository. Any folder that follows the
-[data layout](#data-layout) plays in this viewer; `tools/make_web_demo.py` turns an export into a publishable
-dataset and prints its `datasets.json` entry.
-
-## Repository layout
-
-| Branch | Contents |
-|---|---|
-| `main` | the viewer (`index.html`, `gs-rt.js`, `decoder.js`, `renderer.js`, `datasets.json`), `tools/make_web_demo.py` and the Pages workflow |
-| `demo-data` | the demo dataset (`KF_demo/`), deployed to `data/` on GitHub Pages |
-
-Deploying: push `main` first (the first branch pushed to an empty repository becomes its default branch, and only
-the default branch may deploy to Pages), then `demo-data`. Set *Settings → Pages → Source* to **GitHub Actions**
-(not "Deploy from a branch") and run the workflow, which checks out both branches. After updating the data,
-re-run the *Deploy to GitHub Pages* workflow from the Actions tab. Replace the `demo-data` commit
-(amend + force-push) instead of stacking new ones, so the repository does not grow with old copies.
 
 ## License
 
 - **Viewer code:** [Apache License 2.0](LICENSE).
-- **Demo data** (`demo-data` branch, `data/KF_demo/`): [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/) — non-commercial use only, with attribution.
+- **Demo data** (`demo-data` branch, `data/KF_demo/`): [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/). Non-commercial use only, with attribution.
 
 This viewer is an independent implementation for playing ClipGStream reconstructions; it is not affiliated with
 the ClipGStream authors. If you use the method, please cite the paper:
