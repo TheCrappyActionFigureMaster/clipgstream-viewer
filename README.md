@@ -16,153 +16,100 @@ rasterization all run on the GPU — decoded Gaussians never leave it. No WASM, 
 
 ## Turning on WebGPU
 
-The viewer checks for a hardware WebGPU adapter before downloading anything. If it finds none, it shows these steps.
-
 <details open>
-<summary><b>Windows</b></summary>
-
-Chrome or Edge 113+ has WebGPU on by default.
+<summary><b>Windows</b> — Chrome / Edge 113+</summary>
 
 1. Update the graphics driver.
-2. Keep *Settings → System → Use graphics acceleration when available* on.
-3. On laptops with two GPUs, set the browser to *High performance* in Windows *Settings → System → Display → Graphics*.
-4. If it still fails, enable `chrome://flags/#ignore-gpu-blocklist` (Edge: `edge://flags`) and restart the browser.
+2. Turn on *Settings → System → Use graphics acceleration when available*.
+3. Laptops with two GPUs: set the browser to *High performance* in Windows *Settings → System → Display → Graphics*.
+4. Still failing: enable `chrome://flags/#ignore-gpu-blocklist` (Edge: `edge://flags`) and restart.
 
 </details>
 
 <details open>
-<summary><b>macOS</b></summary>
+<summary><b>macOS</b> — Chrome / Edge 113+, Safari 26+</summary>
 
-Chrome or Edge 113+, or Safari 26 and later, have WebGPU on by default.
-
-In older Safari versions, enable *Develop → Feature Flags → WebGPU*. To show the Develop menu, turn it on in *Settings → Advanced*.
+- On by default. Older Safari: *Develop → Feature Flags → WebGPU* (Develop menu: *Settings → Advanced*).
 
 </details>
 
 <details open>
-<summary><b>Linux</b></summary>
+<summary><b>Linux</b> — Chrome</summary>
 
-Chrome often blocklists the GPU and silently falls back to a software WebGPU (SwiftShader), which is thousands of times slower. Quit Chrome completely and start it with:
+- Chrome often blocklists the GPU and falls back to software WebGPU (SwiftShader). Quit Chrome and start it with:
 
-```bash
-google-chrome --ignore-gpu-blocklist --enable-features=Vulkan
-```
+  ```bash
+  google-chrome --ignore-gpu-blocklist --enable-features=Vulkan
+  ```
 
-On NVIDIA, use the proprietary driver. `chrome://gpu` should then report WebGPU as *Hardware accelerated*.
+- NVIDIA: use the proprietary driver.
 
 </details>
 
 ---
 
-## Pipeline: from a trained model to WebGPU playback
-
-Each stage below lists what it does and how the data is prepared for the browser.
+## Pipeline
 
 ### 1. Trained model (ClipGStream)
 
-- **Clips.** The sequence is split into clips of `clip_size` frames (10 in the demo, 17 clips = 170 frames).
-- **Reference clip.** Learns the full set of **anchors** (149,679 in the demo). Every later clip reuses them.
-- **Source clips.** Store only the **residual anchors** they add (up to ~42k per clip in the demo) and their own motion field.
-- **Per anchor:**
-  - position (3 floats);
-  - static feature (64 floats);
-  - scaling (6 floats: 3 for the offsets, 3 for the Gaussian sizes);
-  - spawns `n_offsets` Gaussians (5 in the demo).
-- **Motion field (one per clip):**
-  - 4D multiresolution hash grid over (x, y, z, t), in the style of instant-ngp;
-  - 16 levels × 4 features → 64-dim encoding;
-  - followed by a small "fused" MLP, 64 → 128 → 64 with ReLU and no bias;
-  - output: a 64-dim **dynamic feature**, i.e. how this anchor looks and moves at time t.
-- **Decode MLPs (four, shared by all clips).** Input is the 128-dim feature `[static 64 | dynamic 64]`:
-  | MLP | Layers | Output per anchor |
+- **Clips** — 10 frames each; the demo has 17 clips (170 frames).
+- **Reference clip** — the full anchor set (149,679), reused by every later clip.
+- **Source clips** — only their residual anchors (≤ ~42k) plus their own motion field.
+- **Anchor** — position, 64-dim static feature, 6 scaling values; spawns 5 Gaussians.
+- **Motion field** (per clip) — 4D hash grid over (x, y, z, t), 16 levels × 4 features → fused MLP 64 → 128 → 64 (ReLU, no bias) → 64-dim dynamic feature.
+- **Decode MLPs** (shared) — input `[static 64 | dynamic 64]`:
+
+  | MLP | Layers | Output (per Gaussian) |
   |---|---|---|
-  | opacity | 128 → 256 → 5, sigmoid | one opacity per Gaussian |
-  | color | 128 → 256 → 15, sigmoid | RGB per Gaussian |
-  | cov | 128 → 256 → 35 | 3 scale + 4 rotation (quaternion) per Gaussian |
-  | offset | 128 → 512 → 15 | xyz offset from the anchor per Gaussian |
+  | opacity | 128 → 256 → 5, sigmoid | opacity |
+  | color | 128 → 256 → 15, sigmoid | RGB |
+  | cov | 128 → 256 → 35 | 3 scale + 4 quaternion |
+  | offset | 128 → 512 → 15 | xyz offset from the anchor |
 
-### 2. Export: PyTorch / tiny-cuda-nn → plain GPU buffers
+### 2. Export (offline, CUDA; not in this repo)
 
-- Done once, offline, by an exporter in the training code (needs CUDA; not part of this repo).
-- **Hash grid table:**
-  - written as f16;
-  - 2¹⁶ entries × 4 features × 16 levels = 4,194,304 values, **8 MB per clip**.
-- **Fused MLP weights:**
-  - tiny-cuda-nn stores the network parameters first and the hash table after them in one buffer, so the two are split there;
-  - its weights use a 16×16 tensor-core tile layout, so each layer is **un-swizzled** into an ordinary matrix;
-  - checked against tiny-cuda-nn: cosine similarity 1.0.
-- **Decode MLP weights:**
-  - stored **transposed** (`[in, hidden]`, `[hidden, out]`);
-  - neighbouring GPU threads then read neighbouring memory (coalesced reads).
-- **Anchors:** positions as f32; static features and scaling as f16 (half the download and the GPU memory).
-- **Base sharing:** the reference anchors are written once to `base/`; each clip folder holds only its residual anchors.
-- **`manifest.json`:** records the clips, file names, hash-grid levels and bounds, and MLP sizes. The decode-MLP shader is generated from these numbers.
+- **Hash grid** — f16, 2¹⁶ × 4 × 16 levels, 8 MB per clip.
+- **Fused MLP** — split from tiny-cuda-nn's parameter buffer (network first, then hash table) and un-swizzled from its 16×16 tensor-core layout; matches tiny-cuda-nn (cosine 1.0).
+- **Decode MLPs** — stored transposed for coalesced GPU reads.
+- **Anchors** — positions f32; features and scaling f16.
+- **Base sharing** — reference anchors written once to `base/`; clips hold only residuals.
+- **`manifest.json`** — clips, files, hash-grid levels and bounds, MLP sizes; the decode shader is generated from it.
 
 ### 3. Packaging (`tools/make_web_demo.py`)
 
-- Copies only the files the viewer fetches, and can trim to the first N clips.
-- Adds `title`, `frames`, `fps`, `total_bytes` (for the progress bar) and the data license to the manifest.
-- Checks that every file is below GitHub's 100 MB limit, and prints the `datasets.json` entry.
-- Demo result: 88 files, 262 MB, about 15 MB per clip.
+- Keeps only the files the viewer fetches; optional first-N-clips trim.
+- Adds title, frames, fps, total size and license to the manifest; checks GitHub's 100 MB file limit.
+- Demo: 88 files, 262 MB (~15 MB per clip).
 
 ### 4. Startup and streaming (`gs-rt.js`)
 
-- **GPU check first.** Asks for a WebGPU adapter before any download. If there is none, or it is the software SwiftShader adapter, the page shows per-OS instructions (see [Turning on WebGPU](#turning-on-webgpu)) and stops.
-- **Dataset.** Reads `datasets.json` (default dataset, initial camera) and then the dataset's `manifest.json`.
-- **One GPU device.** A single WebGPU device is shared by the decoder and the renderer, so decoded frames never leave the GPU.
-- **Clip by clip.** Downloads one clip at a time. The base and decode MLPs are downloaded once and reused for every clip.
-- **Early start.** Playback begins after the first frame is decoded; the remaining clips stream in the background.
+- **GPU check** before any download; no adapter or SwiftShader → per-OS instructions.
+- **One WebGPU device** shared by decoder and renderer; decoded frames stay on the GPU.
+- **Clip-by-clip download**; base and decode MLPs fetched once.
+- **Early start** — plays after the first decoded frame while the rest streams in.
 
-### 5. Neural decoding on the GPU (`decoder.js`, WGSL compute)
+### 5. Decoding (`decoder.js`, WGSL compute)
 
-The decoder runs the whole network for every frame; only a 4-byte survivor count is read back to the CPU.
-
-- **Pass 1: hash grid, one thread per anchor.**
-  - Position is normalised to the scene bounding box; time `t` is the frame's position inside its clip.
-  - For each of the 16 levels:
-    - finds the 16 surrounding grid corners in 4D;
-    - looks them up: level 0 directly, finer levels through a spatial hash (coordinates × primes, XOR, mod 2¹⁶);
-    - blends them with quadrilinear weights.
-  - Result: a 64-dim encoding per anchor.
-- **Pass 2: MLPs and assembly, one 128-thread workgroup per 4 anchors.**
-  - **Weight sharing:** each weight is read once from memory and used for all 4 anchors.
-  - **On-chip activations:** hidden activations stay in workgroup shared memory.
-  - **Order:**
-    - fused MLP → 64-dim dynamic feature;
-    - concatenated with the static feature;
-    - the 4 decode MLPs;
-    - assemble each Gaussian:
-      - position = anchor + offset × anchor scaling;
-      - size = base scale × sigmoid(output);
-      - rotation = normalised quaternion;
-      - colour → spherical-harmonics DC term.
-  - **Culling:** Gaussians with opacity ≤ `keep` (0.05) are dropped.
-  - **Compaction:** survivors are appended with an atomic counter, so the output is dense.
-- **Pass 3: pack.** Each Gaussian is packed to f16, 36 bytes instead of 68.
-- **Cost.** Measured on an RTX 5090: about **5–6 ms** per frame, ~850k Gaussians per frame. The full demo keeps ~5 GB of decoded frames on the GPU.
-- **Decode once.** The output does not depend on the camera, so each frame is decoded only once. The clip's weights are freed after its 10 frames are decoded.
+- **Pass 1 — hash grid** (thread per anchor): normalised position + time in clip → 16 corners per level (level 0 dense, others hashed) → quadrilinear blend → 64-dim encoding.
+- **Pass 2 — MLPs** (128-thread workgroup per 4 anchors, weights shared, activations in shared memory):
+  - fused MLP → dynamic feature → concat static → 4 decode MLPs;
+  - position = anchor + offset × scaling; size = base × sigmoid; rotation = normalised quaternion; colour → SH DC;
+  - drop opacity ≤ 0.05; compact survivors with an atomic counter.
+- **Pass 3 — pack** to f16 (36 B per Gaussian instead of 68).
+- **Cost** — ~5–6 ms and ~850k Gaussians per frame on an RTX 5090; ~5 GB for the full demo.
+- **Decode once** — camera-independent; each clip's weights are freed after its 10 frames.
 
 ### 6. Rendering (`renderer.js`)
 
-Runs every screen refresh.
-
-- **Depth sort:**
-  - each Gaussian's view depth is quantised into 65,536 bins;
-  - a GPU counting sort (histogram → prefix sum → scatter) orders them back to front.
-- **Projection (EWA splatting):**
-  - 3D covariance Σ = R·diag(s²)·Rᵀ;
-  - into camera space, then onto the screen with the projection Jacobian J → 2D covariance;
-  - a 0.3 px² dilation is added, which avoids sub-pixel aliasing.
-- **Drawing:**
-  - each Gaussian is drawn as one instanced quad along the eigenvectors of its 2D covariance;
-  - the fragment shader computes α = opacity · exp(−½ r²);
-  - premultiplied colours are blended back to front.
+- **Sort** — depth quantised into 65,536 bins; GPU counting sort, back to front.
+- **Project** — EWA: Σ = R·diag(s²)·Rᵀ → camera space → Jacobian → 2D covariance (+0.3 px² anti-aliasing).
+- **Draw** — one instanced quad per Gaussian; α = opacity · exp(−½ r²); premultiplied blending.
 
 ### 7. Playback
 
-- Frames advance at the chosen fps from the decoded GPU buffers; the timeline seeks to any decoded frame.
-- **Cross-clip crossfade.** At a clip boundary the clip's Gaussian set changes. To hide the jump, two frames are rendered to offscreen textures and mixed linearly in image space (`?fade=N`, default 1 frame on each side).
-- **Memory limit.** If decoded frames reach the GPU memory budget, or the GPU runs out of memory, loading stops cleanly and the loaded part loops.
+- Plays from the decoded GPU buffers at the chosen fps; seekable.
+- **Crossfade** at clip boundaries in image space (`?fade=N`, default 1).
+- **Memory limit** — stops loading cleanly and loops what is loaded.
 
 ---
 
@@ -182,7 +129,7 @@ data/<name>/
   LICENSE                # data license
 ```
 
-`manifest.json` is the only file the browser reads to understand a dataset: which clips exist, where they are, and the network dimensions needed to decode them.
+`manifest.json` tells the viewer which clips exist, where they are and the network sizes.
 
 ---
 
@@ -191,8 +138,7 @@ data/<name>/
 - **Viewer code:** [Apache License 2.0](LICENSE).
 - **Demo data** (`demo-data` branch, `data/KF_demo/`): [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/). Non-commercial use only, with attribution.
 
-This viewer is an independent implementation for playing ClipGStream reconstructions; it is not affiliated with
-the ClipGStream authors. If you use the method, please cite the paper:
+Independent viewer, not affiliated with the ClipGStream authors. If you use the method, please cite:
 
 ```bibtex
 @misc{liang2026clipgstreamclipstreamgaussiansplatting,
@@ -219,14 +165,4 @@ python -m http.server 8080     # any static file server works
 # open http://localhost:8080/
 ```
 
-Datasets are listed in `datasets.json`. With `python -m http.server`, any extra folder under `data/` is listed too. Each entry has these fields:
-
-```text
-{"name", "url", "size_mb", "fps", "default", "camera": [az, el, radius, cx, cy, cz]}
-```
-
-| Field | Meaning |
-|---|---|
-| `size_mb` | Size shown in the picker |
-| `fps` | Default playback rate |
-| `camera` | Initial view. Frame the scene, then copy the `#cam=` part of the URL. |
+Datasets are listed in `datasets.json` (`name`, `url`, `size_mb`, `fps`, `default`, `camera`); copy `camera` from the `#cam=` part of the URL after framing the scene.
