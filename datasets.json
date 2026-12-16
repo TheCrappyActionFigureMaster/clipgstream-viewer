@@ -1,0 +1,4 @@
+[
+  {"name": "KF (Kung Fu)", "url": "./data/KF_demo", "size_mb": 262, "fps": 24, "default": true,
+   "camera": [-3.085, -0.135, 13.144, 0.424, 1.658, 11.049]}
+]

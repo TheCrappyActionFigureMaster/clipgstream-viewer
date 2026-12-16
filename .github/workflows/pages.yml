@@ -1,0 +1,45 @@
+# Deploy the viewer (main) + demo dataset (demo-data branch → data/) to GitHub Pages.
+# Pushing to demo-data does not trigger this workflow (it has no workflow files):
+# after updating the data, run it manually from the Actions tab (workflow_dispatch).
+name: Deploy to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout viewer
+        uses: actions/checkout@v4
+        with:
+          path: site
+      - name: Checkout demo data
+        uses: actions/checkout@v4
+        with:
+          ref: demo-data
+          path: site/data
+      - name: Remove git metadata
+        run: rm -rf site/.git site/data/.git site/.github
+      - uses: actions/configure-pages@v5
+        with:
+          enablement: true
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deployment
+        uses: actions/deploy-pages@v4

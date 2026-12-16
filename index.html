@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ClipGStream — WebGPU 4D Gaussian Splatting viewer</title>
+  <meta name="description" content="Real-time playback of streamable dynamic 4D Gaussian Splatting (ClipGStream), decoded and rendered entirely in WebGPU." />
+  <style>
+    html,body{margin:0;height:100%;background:#000;color:#ddd;font-family:ui-monospace,Menlo,Consolas,monospace;overflow:hidden}
+    #c{width:100vw;height:100vh;display:block;touch-action:none}
+    #log{position:fixed;top:8px;left:8px;z-index:10;white-space:pre-wrap;max-width:60vw;font-size:12px;background:rgba(0,0,0,.55);padding:6px 8px;border-radius:4px;pointer-events:none}
+    #prog{position:fixed;top:0;left:0;right:0;height:3px;z-index:12;background:rgba(255,255,255,.08)}
+    #progbar{height:100%;width:0;background:#2a4;transition:width .2s}
+    #picker{position:fixed;top:8px;right:8px;z-index:11;background:rgba(20,20,20,.85);padding:8px 10px;border-radius:6px;font-size:12px;display:flex;gap:6px;align-items:center;flex-wrap:wrap;max-width:46vw}
+    #picker select,#picker input,#picker button{font-family:inherit;font-size:12px;background:#222;color:#ddd;border:1px solid #555;border-radius:4px;padding:3px 6px}
+    #picker button{cursor:pointer;background:#2a4}
+    #picker input#fr{width:110px}#picker input#fps{width:42px}
+    #gpu{position:fixed;bottom:8px;left:8px;z-index:11;font-size:12px;background:rgba(0,0,0,.55);padding:4px 8px;border-radius:4px;color:#5f5}
+    #about{position:fixed;bottom:8px;right:8px;z-index:11;font-size:12px;background:rgba(0,0,0,.55);padding:4px 8px;border-radius:4px}
+    #about a{color:#8cf}
+    #ctrl{position:fixed;bottom:40px;left:50%;transform:translateX(-50%);z-index:11;display:flex;gap:8px;align-items:center;background:rgba(20,20,20,.7);padding:6px 10px;border-radius:8px}
+    #ctrl button{font-size:18px;cursor:pointer;background:rgba(40,40,40,.9);color:#ddd;border:1px solid #555;border-radius:6px;width:44px;height:36px}
+    #ctrl button:hover{background:#2a4}
+    #ctrl input#seek{width:46vw;accent-color:#2a4}
+    #ctrl #frmlbl{font-size:12px;color:#ddd;min-width:80px;text-align:right}
+    #msg{position:fixed;inset:0;z-index:20;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.75)}
+    #msg[hidden],#prog[hidden],#ctrl[hidden]{display:none}
+    #msgbox{max-width:560px;margin:16px;background:#161616;border:1px solid #444;border-radius:10px;padding:20px 24px;font-size:14px;line-height:1.5}
+    #msgbox h2{margin:0 0 12px;font-size:18px;color:#fff}
+    #msgbox code{background:#000;padding:2px 5px;border-radius:3px;color:#8f8;word-break:break-all}
+    #msgbtns{margin-top:16px;display:flex;gap:8px}
+    #msgbtns button{font:inherit;cursor:pointer;background:#2a4;color:#fff;border:0;border-radius:6px;padding:6px 14px}
+  </style>
+</head>
+<body>
+<div id="prog" hidden><div id="progbar"></div></div>
+<div id="log">loading…</div>
+<div id="ctrl" hidden>
+  <button id="playpause" title="Play / pause (space)">⏸</button>
+  <button id="restart" title="Restart from the first frame">⏮</button>
+  <input type="range" id="seek" min="0" max="0" value="0" step="1" title="Timeline" />
+  <span id="frmlbl">–</span>
+</div>
+<div id="picker">
+  <span>dataset</span>
+  <select id="ds"></select>
+  <span>frames</span><input id="fr" placeholder="all" title="global frame ids, e.g. 0-49,100-119" />
+  <span>fps</span><input id="fps" value="24" />
+  <button id="go">Load ▶</button>
+</div>
+<div id="gpu">GPU: detecting…</div>
+<div id="about"><a href="https://github.com/TheCrappyActionFigureMaster/clipgstream-viewer" target="_blank" rel="noopener">source</a></div>
+<div id="msg" hidden><div id="msgbox"><h2 id="msgtitle"></h2><div id="msgbody"></div><div id="msgbtns"></div></div></div>
+<canvas id="c"></canvas>
+<script type="module" src="./gs-rt.js"></script>
+</body>
+</html>

@@ -1,0 +1,370 @@
+// gs-rt.js — all-WebGPU realtime viewer: decoder (shared device) decodes frames into GPU buffers,
+// renderer sorts + rasterizes them every frame. Playback starts as soon as the first frame is decoded;
+// the remaining clips stream in the background.
+import { createDecoder, createSharedDevice, setAssetVersion, probeAdapter, fbuf, netStats, setDeviceLostHandler } from './decoder.js';
+import { createRenderer } from './renderer.js';
+
+const params = new URLSearchParams(location.search);
+const KEEP = parseFloat(params.get('keep') || '0.05');
+// gframes: "0-9", "0-9,20,30-35" or a plain comma list of global frame ids
+function parseFrames(str) {
+  const out = [];
+  for (const tok of String(str).split(',')) {
+    const t = tok.trim(); if (!t) continue;
+    const m = t.match(/^(\d+)\s*-\s*(\d+)$/);
+    if (m) { for (let i = Math.min(+m[1], +m[2]); i <= Math.max(+m[1], +m[2]); i++) out.push(i); }
+    else { const n = parseInt(t); if (!isNaN(n)) out.push(n); }
+  }
+  return out;
+}
+const _gfParam = params.get('gframes');
+let GFRAMES = _gfParam ? parseFrames(_gfParam) : null;   // null = every clip in the manifest
+
+const $ = (id) => document.getElementById(id);
+const logEl = $('log');
+const log = (m) => { logEl.textContent = m; console.log(m); };
+const progEl = $('prog'), progBar = $('progbar');
+function setProgress(frac) {
+  if (frac == null) { progEl.hidden = true; return; }
+  progEl.hidden = false; progBar.style.width = `${Math.max(0, Math.min(1, frac)) * 100}%`;
+}
+
+// ---------- full-screen message (no WebGPU, software GPU, device lost, errors) ----------
+function showMessage(title, html, buttons = []) {
+  const box = $('msg');
+  $('msgtitle').textContent = title;
+  $('msgbody').innerHTML = html;
+  const bt = $('msgbtns'); bt.replaceChildren();
+  for (const b of buttons) {
+    const el = document.createElement('button'); el.textContent = b.label;
+    el.addEventListener('click', () => { box.hidden = true; b.onClick(); });
+    bt.appendChild(el);
+  }
+  box.hidden = false;
+}
+const CHROME_FLAGS = '<code>google-chrome --ignore-gpu-blocklist --enable-features=Vulkan</code>';
+const MSG = {
+  'no-webgpu': ['WebGPU is not available',
+    'This viewer decodes and renders everything on the GPU with <b>WebGPU</b>, which this browser does not provide.<br><br>' +
+    'Use a recent desktop <b>Chrome</b> or <b>Edge</b> (113+). Newer Safari / Firefox builds may also work.'],
+  'no-adapter': ['No GPU available to WebGPU',
+    'The browser supports WebGPU but did not return a GPU adapter — the GPU is probably blocklisted.<br><br>' +
+    'Check <code>chrome://gpu</code>. On Linux, launch Chrome with:<br>' + CHROME_FLAGS],
+  'software': ['WebGPU is running on a software renderer',
+    'The browser picked a CPU emulation of WebGPU (SwiftShader) instead of your graphics card, so decoding would take minutes per frame.<br><br>' +
+    'On Linux + NVIDIA, launch Chrome with:<br>' + CHROME_FLAGS + '<br>then check that <code>chrome://gpu</code> reports WebGPU as <i>Hardware accelerated</i>.'],
+};
+
+const trimUrl = (u) => (u || '').replace(/\/+$/, '');
+// ---------- dataset list: datasets.json, falling back to the dev server's directory listing ----------
+async function loadDatasets() {
+  let list = [];
+  try {
+    const r = await fetch('./datasets.json', { cache: 'no-store' });
+    if (r.ok) { const j = await r.json(); if (Array.isArray(j)) list = j; }
+  } catch (e) {}
+  try {   // local dev: python -m http.server lists ./data/ — append folders not already listed
+    const r = await fetch('./data/', { cache: 'no-store' });
+    if (r.ok) {
+      const html = await r.text();
+      const known = new Set(list.map(d => trimUrl(d.url)));
+      for (const m of html.matchAll(/href="([^"?]+)\/"/g)) {
+        const n = decodeURIComponent(m[1]).replace(/\/$/, '');
+        if (!n || n.startsWith('.') || /[/:]/.test(n) || known.has('./data/' + n)) continue;
+        known.add('./data/' + n); list.push({ name: n, url: './data/' + n });
+      }
+    }
+  } catch (e) {}
+  return list;
+}
+
+function initPicker(list, current) {
+  const ds = $('ds'), fr = $('fr'), fpsEl = $('fps'), go = $('go');
+  ds.replaceChildren();
+  for (const d of list) {
+    const o = document.createElement('option');
+    o.value = trimUrl(d.url);
+    o.textContent = d.size_mb ? `${d.name} (${d.size_mb} MB)` : d.name;
+    ds.appendChild(o);
+  }
+  if (!list.length) { const o = document.createElement('option'); o.value = ''; o.textContent = '(no datasets)'; ds.appendChild(o); }
+  if (current && [...ds.options].some(o => o.value === current)) ds.value = current;
+  fr.value = params.get('gframes') || '';
+  go.addEventListener('click', () => {
+    if (!ds.value) return;
+    const q = new URLSearchParams();
+    q.set('data', ds.value);
+    if (fr.value.trim()) q.set('gframes', fr.value.trim());
+    if (fpsEl.value) q.set('fps', fpsEl.value);
+    for (const k of ['keep', 'fade', 'budget']) if (params.get(k) != null) q.set(k, params.get(k));
+    // keep the #cam view only when reloading the same dataset
+    location.href = `${location.pathname}?${q}${ds.value === current ? location.hash : ''}`;
+  });
+}
+
+// ---------- minimal mat4 (column-major, matches WGSL) ----------
+function perspectiveZO(fovy, aspect, near, far) {
+  const f = 1/Math.tan(fovy/2), nf = 1/(near-far);
+  return new Float32Array([f/aspect,0,0,0, 0,f,0,0, 0,0,far*nf,-1, 0,0,far*near*nf,0]);
+}
+function lookAt(eye, ctr, up) {
+  let z0=eye[0]-ctr[0],z1=eye[1]-ctr[1],z2=eye[2]-ctr[2];
+  let zl=1/Math.hypot(z0,z1,z2); z0*=zl;z1*=zl;z2*=zl;
+  let x0=up[1]*z2-up[2]*z1,x1=up[2]*z0-up[0]*z2,x2=up[0]*z1-up[1]*z0;
+  let xl=Math.hypot(x0,x1,x2)||1; xl=1/xl; x0*=xl;x1*=xl;x2*=xl;
+  let y0=z1*x2-z2*x1,y1=z2*x0-z0*x2,y2=z0*x1-z1*x0;
+  return new Float32Array([x0,y0,z0,0, x1,y1,z1,0, x2,y2,z2,0,
+    -(x0*eye[0]+x1*eye[1]+x2*eye[2]), -(y0*eye[0]+y1*eye[1]+y2*eye[2]), -(z0*eye[0]+z1*eye[1]+z2*eye[2]), 1]);
+}
+const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const MB = (b) => (b / 1e6).toFixed(0);
+
+async function main(DATA, probe, entry = {}) {
+  const mr = await fetch(`${DATA}/manifest.json`, { cache: 'no-store' });
+  if (!mr.ok) throw new Error(`${DATA}/manifest.json → HTTP ${mr.status}`);
+  const manifest = await mr.json();
+  setAssetVersion(manifest.version || '');   // cache-busting: a re-export bumps the version
+  manifest._dataRoot = DATA;
+  const CS = manifest.clip_size;
+  if (!GFRAMES) {
+    GFRAMES = [];
+    for (const cl of manifest.clips) { const b = cl.id * CS; for (let k = 0; k < CS; k++) GFRAMES.push(b + k); }
+  }
+  const TOTAL = GFRAMES.length;
+  const fpsInput = $('fps');
+  if (!params.get('fps')) fpsInput.value = String(entry.fps || manifest.fps || 24);
+  if (manifest.title) document.title = `${manifest.title} — ClipGStream WebGPU viewer`;
+
+  const canvas = $('c');
+  const dpr = Math.min(devicePixelRatio || 1, 1.5);
+  function resize() { canvas.width = innerWidth * dpr; canvas.height = innerHeight * dpr; }
+  resize(); addEventListener('resize', resize);
+
+  const device = await createSharedDevice(log, 512 << 20, probe.adapter);
+  const renderer = createRenderer(device, canvas, 5_000_000);
+
+  // ---- camera framing from the reference anchors (1%..99% percentile box ignores outliers) ----
+  const firstClip = manifest.clips.find(x => x.id === Math.floor(GFRAMES[0] / CS)) || manifest.clips[0];
+  const bref = (firstClip.base && manifest.bases && manifest.bases[firstClip.base]) || manifest.base;
+  const apath = bref ? `${DATA}/${bref.dir}/anchor.f32` : `${DATA}/${firstClip.dir}/anchor.f32`;
+  const anchor = new Float32Array(await fbuf(apath, { shared: true })), NA = anchor.length / 3;
+  const mn = [0,0,0], mx = [0,0,0];
+  for (let d = 0; d < 3; d++) {
+    const a = new Float32Array(NA);
+    for (let j = 0; j < NA; j++) a[j] = anchor[j*3+d];
+    a.sort();
+    mn[d] = a[Math.floor(NA*0.01)]; mx[d] = a[Math.floor(NA*0.99)];
+  }
+  const ctr = [(mn[0]+mx[0])/2, (mn[1]+mx[1])/2, (mn[2]+mx[2])/2];
+  const size = Math.max(mx[0]-mn[0], mx[1]-mn[1], mx[2]-mn[2]) || 1;
+
+  // ---- frame store (filled progressively) + cross-clip crossfade segments ----
+  // Crossfade: a segment is a run of consecutive frames from the same clip. Around each boundary the
+  // old segment fades out while the new one fades in (image-space mix) to hide clip-to-clip jumps.
+  // ?fade=N sets the half window in frames (0 = off, default 1).
+  const frames = [];
+  const FADEH = Math.max(0, parseInt(params.get('fade') ?? '1', 10) || 0);
+  let segs = [], segOf = new Int32Array(0);
+  function rebuildSegs() {
+    segs = [];
+    frames.forEach((f, i) => { const c = Math.floor(f.gf / CS);
+      if (!segs.length || segs[segs.length-1].clip !== c) segs.push({ start: i, end: i, clip: c });
+      else segs[segs.length-1].end = i; });
+    segOf = new Int32Array(frames.length);
+    segs.forEach((s, si) => { for (let i = s.start; i <= s.end; i++) segOf[i] = si; });
+  }
+  const asLayer = (f, fade) => ({ buffer: f.buffer, count: f.count, f16: f.f16, fade });
+  const segLen = si => segs[si].end - segs[si].start + 1;
+  const boundH = (a, b) => Math.min(FADEH, segLen(a) >> 1, segLen(b) >> 1);
+  function layersFor(i) {
+    const fr = frames[i];
+    if (!FADEH) return [asLayer(fr, 1)];
+    const si = segOf[i], s = segs[si];
+    const p = i - s.start, r = s.end - i;
+    if (si + 1 < segs.length) {                              // segment tail: fade out, next segment fades in
+      const H = boundH(si, si + 1);
+      if (H && r < H) { const t = (H - r) / (2 * H + 1);
+        return [asLayer(fr, 1 - t), asLayer(frames[segs[si+1].start], t)]; }
+    }
+    if (si > 0) {                                            // segment head: previous segment fades out
+      const H = boundH(si - 1, si);
+      if (H && p < H) { const t = (H + p + 1) / (2 * H + 1);
+        return [asLayer(frames[segs[si-1].end], 1 - t), asLayer(fr, t)]; }
+    }
+    return [asLayer(fr, 1)];
+  }
+
+  // ---- background decode: one clip at a time, freeing each clip's parameters after its frames are decoded ----
+  // GPU memory budget for decoded frames (GB). Default is conservative on integrated / mobile GPUs.
+  const BUDGET = (parseFloat(params.get('budget')) || probe.budgetGB) * 1e9;
+  const totalBytes = manifest.total_bytes || 0;
+  let loadDone = false, stopReason = '';
+  function status(extra = '') {
+    const dl = totalBytes ? `${MB(netStats.bytes)} / ${MB(totalBytes)} MB` : `${MB(netStats.bytes)} MB`;
+    log(`Loading… ${dl} · decoded ${frames.length}/${TOTAL} frames${extra ? ' · ' + extra : ''}`);
+    // half download, half decode (decode trails the download of each clip)
+    setProgress(totalBytes ? 0.5 * Math.min(1, netStats.bytes / totalBytes) + 0.5 * frames.length / TOTAL : frames.length / TOTAL);
+  }
+  async function decodeAll() {
+    let bytes = 0, curDec = null, curClip = -1;
+    try {
+      for (let i = 0; i < GFRAMES.length; i++) {
+        const gf = GFRAMES[i], c = Math.floor(gf / CS), t = (gf % CS) / CS;
+        if (c !== curClip) {
+          if (curDec) { curDec.destroy(); curDec = null; curClip = -1; }
+          const clip = manifest.clips.find(x => x.id === c);
+          if (!clip) { console.warn(`clip ${c} not in manifest, skipping frame ${gf}`); continue; }
+          status(`clip ${c}`);
+          let err = null;
+          for (let attempt = 0; attempt < 3 && !curDec; attempt++) {   // retry transient network errors
+            device.pushErrorScope('out-of-memory');
+            err = null;
+            try { curDec = await createDecoder(clip, `${DATA}/${clip.dir}`, manifest, () => status(`clip ${c}`), device); }
+            catch (e) { err = e; console.warn('createDecoder failed', e); }
+            if (await device.popErrorScope()) { if (curDec) curDec.destroy(); curDec = null; err = null; break; }
+            if (!curDec && attempt < 2) await new Promise(r => setTimeout(r, 1000 * (attempt + 1)));
+          }
+          if (!curDec) { stopReason = err ? `failed to load clip ${c}: ${err.message}` : 'out of GPU memory'; break; }
+          curClip = c;
+        }
+        device.pushErrorScope('out-of-memory');
+        let res = null;
+        let derr = null;
+        try { res = await curDec.decodeToGPU(t, KEEP); } catch (e) { derr = e; console.warn('decode failed', e); }
+        if (await device.popErrorScope()) { stopReason = 'out of GPU memory'; break; }
+        if (!res) { stopReason = `decode failed: ${derr ? derr.message : 'unknown error'}`; break; }
+        bytes += res.count * (res.f16 ? 9 : 17) * 4;
+        frames.push({ buffer: res.buffer, count: res.count, f16: res.f16, gf });
+        rebuildSegs();
+        seek.max = frames.length - 1;
+        status(`clip ${c}`);
+        if (bytes > BUDGET && i + 1 < GFRAMES.length) { stopReason = `GPU memory budget ${BUDGET / 1e9} GB reached`; break; }
+      }
+    } finally {
+      if (curDec) curDec.destroy();
+      loadDone = true;
+      setProgress(null);
+    }
+    if (!frames.length) throw new Error(stopReason || 'no frames could be decoded');
+    const hint = /memory/.test(stopReason) ? '; try ?budget=GB' : '';
+    const partial = frames.length < TOTAL ? ` (${frames.length}/${TOTAL} frames — ${stopReason || 'some clips missing'}${hint})` : '';
+    log(`${manifest.title || 'ClipGStream'} · ${frames.length} frames${partial}\n` +
+        'drag: orbit · right-drag / shift-drag: pan · wheel / pinch: zoom · space: play/pause');
+  }
+
+  // ---- orbit camera (up = [0,-1,0]); left drag orbits, right/shift drag pans, wheel/pinch zooms ----
+  let az = 0, el = 0.15, radius = 1.5 * size;
+  // Initial view: #cam=az,el,radius,cx,cy,cz in the URL (updated as you move, so a view can be shared),
+  // else datasets.json "camera" for this dataset, else the auto framing above.
+  const camFrom = (arr) => { if (!arr || arr.length < 3 || arr.some(v => !isFinite(v))) return false;
+    [az, el, radius] = arr; if (arr.length >= 6) { ctr[0] = arr[3]; ctr[1] = arr[4]; ctr[2] = arr[5]; } return true; };
+  const hashCam = new URLSearchParams(location.hash.slice(1)).get('cam');
+  camFrom(hashCam && hashCam.split(',').map(Number)) || camFrom(entry.camera);
+  let camTimer = 0;
+  function saveCam() {   // throttled: write the current view into the URL hash
+    clearTimeout(camTimer);
+    camTimer = setTimeout(() => {
+      const r = (v) => +v.toFixed(3);
+      history.replaceState(null, '', `${location.pathname}${location.search}#cam=${[az, el, radius, ...ctr].map(r).join(',')}`);
+    }, 300);
+  }
+  let drag = false, pan = false, px = 0, py = 0;
+  canvas.addEventListener('contextmenu', e => e.preventDefault());
+  canvas.addEventListener('pointerdown', e => { drag = true; pan = e.button === 2 || e.shiftKey; px = e.clientX; py = e.clientY; canvas.setPointerCapture(e.pointerId); });
+  canvas.addEventListener('pointerup', () => drag = false);
+  canvas.addEventListener('pointercancel', () => drag = false);
+  function panBy(dx, dy) {   // move the look-at centre; the eye follows
+    const fx = -Math.cos(el)*Math.sin(az), fy = -Math.sin(el), fz = -Math.cos(el)*Math.cos(az);
+    let rx = fz, ry = 0, rz = -fx; const rl = Math.hypot(rx, ry, rz) || 1; rx /= rl; rz /= rl;
+    const ux = ry*fz - rz*fy, uy = rz*fx - rx*fz, uz = rx*fy - ry*fx;
+    const k = radius * 0.0015;
+    ctr[0] += -dx*k*rx + dy*k*ux; ctr[1] += -dx*k*ry + dy*k*uy; ctr[2] += -dx*k*rz + dy*k*uz;
+  }
+  canvas.addEventListener('pointermove', e => { if (!drag) return;
+    const dx = e.clientX - px, dy = e.clientY - py; px = e.clientX; py = e.clientY;
+    if (pan) panBy(dx, dy);
+    else { az += dx * 0.005; el -= dy * 0.005; el = Math.max(-1.5, Math.min(1.5, el)); }
+    saveCam();
+  });
+  canvas.addEventListener('wheel', e => {
+    e.preventDefault();
+    // trackpad pinch arrives as ctrl+wheel; plain wheel / two-finger scroll zooms too
+    radius *= Math.exp(e.deltaY * (e.ctrlKey ? 0.01 : 0.001));
+    saveCam();
+  }, { passive: false });
+
+  let playing = true, cur = 0, shown = -1, lastSwap = performance.now();
+
+  // optional audio, only when the manifest names a file
+  const audio = manifest.audio ? new Audio(`${DATA}/${manifest.audio}`) : null; let hasAudio = false;
+  if (audio) { audio.addEventListener('canplay', () => { hasAudio = true; }); audio.addEventListener('error', () => { hasAudio = false; }); }
+  const fps = () => Math.max(0.1, parseFloat(fpsInput.value) || entry.fps || manifest.fps || 24);
+  function syncAudio() { if (hasAudio) { try { audio.currentTime = cur / fps(); } catch (e) {} } }
+
+  const seek = $('seek'), frmlbl = $('frmlbl');
+  seek.max = 0;
+  seek.addEventListener('input', () => { cur = Math.min(+seek.value, frames.length - 1); shown = -1; lastSwap = performance.now(); syncAudio(); });
+
+  const ppBtn = $('playpause'), rsBtn = $('restart');
+  function setPlaying(p) { playing = p; ppBtn.textContent = p ? '⏸' : '▶';
+    if (audio) { if (p) { syncAudio(); audio.play().catch(() => {}); } else audio.pause(); } }
+  ppBtn.addEventListener('click', () => setPlaying(!playing));
+  rsBtn.addEventListener('click', () => { cur = 0; shown = -1; lastSwap = performance.now(); syncAudio(); if (playing && audio) audio.play().catch(() => {}); });
+  const typing = (t) => (t.tagName === 'INPUT' && t.type !== 'range') || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT';
+  addEventListener('keydown', e => { if (e.code === 'Space' && !typing(e.target)) { e.preventDefault(); setPlaying(!playing); } });
+  $('ctrl').hidden = false;
+
+  let decodeErr = null;
+  decodeAll().catch(e => { decodeErr = e; log('Error: ' + e.message); console.error(e); });
+
+  function loop() {
+    if (decodeErr) return;
+    const now = performance.now();
+    if (frames.length) {
+      if (playing && now - lastSwap >= 1000 / fps()) {
+        let nxt = cur + 1;
+        if (nxt >= frames.length) nxt = loadDone ? 0 : cur;   // still streaming: hold the last decoded frame
+        if (nxt === 0 && cur !== 0 && audio && hasAudio) { try { audio.currentTime = 0; audio.play().catch(() => {}); } catch (e) {} }
+        cur = nxt; lastSwap = now;
+      }
+      const fr = frames[cur];
+      if (shown !== cur || !loadDone) { shown = cur; seek.value = cur; frmlbl.textContent = `${cur + 1} / ${loadDone ? frames.length : TOTAL}`; }
+      const eye = [ctr[0] + radius*Math.cos(el)*Math.sin(az), ctr[1] + radius*Math.sin(el), ctr[2] + radius*Math.cos(el)*Math.cos(az)];
+      const view = lookAt(eye, ctr, [0, -1, 0]);
+      const near = Math.max(0.01, radius - size), far = radius + size;
+      renderer.render(view, perspectiveZO(1.0, canvas.width / canvas.height, near, far), eye, near, far, layersFor(cur));
+    }
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+}
+
+async function boot() {
+  setDeviceLostHandler((info) => {
+    if (info.reason === 'destroyed') return;
+    showMessage('The GPU device was lost', `The graphics driver reset the WebGPU device (${info.message || info.reason}). This usually means the GPU ran out of memory.<br><br>Try reloading, or limit memory with <code>?budget=2</code>.`,
+      [{ label: 'Reload', onClick: () => location.reload() }]);
+  });
+  const list = await loadDatasets();
+  const DATA = trimUrl(params.get('data')) || trimUrl((list.find(d => d.default) || list[0] || {}).url);
+  initPicker(list, DATA);
+
+  const probe = await probeAdapter();
+  const gpuEl = $('gpu');
+  if (!probe.ok) {
+    gpuEl.textContent = 'GPU: WebGPU unavailable'; gpuEl.style.color = '#f55';
+    log('WebGPU unavailable');
+    showMessage(...MSG[probe.reason]);
+    return;
+  }
+  const info = probe.info;
+  gpuEl.textContent = `GPU: ${info.vendor || '?'} / ${info.architecture || info.description || info.device || '?'}` + (probe.software ? ' — software emulation!' : '');
+  gpuEl.style.color = probe.software ? '#f55' : '#5f5';
+  if (!DATA) { log('No dataset found. Put an exported dataset under data/ or list it in datasets.json.'); return; }
+  const entry = list.find(d => trimUrl(d.url) === DATA) || {};
+  const start = () => main(DATA, probe, entry).catch(e => { log('Error: ' + e.message); console.error(e);
+    showMessage('Could not load the dataset', `${esc(e.message)}<br><br>Data URL: <code>${esc(DATA)}</code>`); });
+  if (probe.software) { showMessage(...MSG.software, [{ label: 'Continue anyway', onClick: start }]); return; }
+  start();
+}
+boot();

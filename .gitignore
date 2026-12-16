@@ -1,0 +1,16 @@
+# Whitelist: only the viewer is versioned. Datasets under data/ are never committed here
+# (the demo dataset lives on the demo-data branch).
+/*
+!/.gitignore
+!/.github/
+!/README.md
+!/LICENSE
+!/NOTICE
+!/index.html
+!/gs-rt.html
+!/gs-rt.js
+!/decoder.js
+!/renderer.js
+!/datasets.json
+!/tools/
+__pycache__/
