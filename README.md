@@ -14,23 +14,7 @@ rasterization all run on the GPU — decoded Gaussians never leave it. No WASM, 
 
 ---
 
-## Requirements
-
-| | |
-|---|---|
-| **Browser** | A desktop browser with WebGPU on a real GPU: Chrome / Edge 113+ on Windows, macOS or ChromeOS, or Safari 26+. On Linux, WebGPU usually has to be turned on with flags ([see below](#turning-on-webgpu)). Other browsers with WebGPU may work but are untested. |
-| **GPU** | A discrete GPU is recommended. The full demo keeps about **5 GB** of decoded frames in GPU memory. |
-| **Device** | Desktop or laptop. Phones and tablets are not supported. |
-
-**GPU memory budget.** When the budget is reached, the viewer plays a shorter loop. Override it with `?budget=GB`.
-
-| GPU | Default budget |
-|---|---|
-| Discrete, and all others | 8 GB |
-| Apple Silicon | Half the system RAM, up to 4 GB |
-| Intel (non-Arc) and mobile GPUs | 1.5 GB |
-
-### Turning on WebGPU
+## Turning on WebGPU
 
 The viewer checks for a hardware WebGPU adapter before downloading anything. If it finds none, it shows these steps.
 
@@ -67,57 +51,6 @@ google-chrome --ignore-gpu-blocklist --enable-features=Vulkan
 On NVIDIA, use the proprietary driver. `chrome://gpu` should then report WebGPU as *Hardware accelerated*.
 
 </details>
-
----
-
-## Controls
-
-| Input | Action |
-|---|---|
-| Left drag | Orbit |
-| Right drag / Shift + drag | Pan |
-| Wheel / trackpad pinch | Zoom |
-| Space, ⏸ | Play / pause |
-| Timeline | Seek |
-
-The current view is kept in the URL (`#cam=…`), so you can share a link to a specific view.
-
-### URL parameters
-
-| Parameter | Example | Meaning |
-|---|---|---|
-| `data` | `data=<url>` | Dataset folder. Can be on another origin if it allows CORS. |
-| `gframes` | `gframes=0-49,100-119` | Global frames to play |
-| `fps` | `fps=24` | Playback rate |
-| `budget` | `budget=8` | GB of GPU memory for decoded frames |
-| `keep` | `keep=0.05` | Opacity threshold: fainter Gaussians are dropped (default `0.05`) |
-| `fade` | `fade=1` | Cross-clip crossfade half-window, in frames (default `1`, `0` = off) |
-| `#cam` | `#cam=az,el,radius,cx,cy,cz` | Initial view |
-
----
-
-## Run locally
-
-```bash
-git clone https://github.com/TheCrappyActionFigureMaster/clipgstream-viewer
-cd clipgstream-viewer
-git clone --depth 1 -b demo-data https://github.com/TheCrappyActionFigureMaster/clipgstream-viewer data
-rm -rf data/.git
-python -m http.server 8080     # any static file server works
-# open http://localhost:8080/
-```
-
-Datasets are listed in `datasets.json`. With `python -m http.server`, any extra folder under `data/` is listed too. Each entry has these fields:
-
-```text
-{"name", "url", "size_mb", "fps", "default", "camera": [az, el, radius, cx, cy, cz]}
-```
-
-| Field | Meaning |
-|---|---|
-| `size_mb` | Size shown in the picker |
-| `fps` | Default playback rate |
-| `camera` | Initial view. Frame the scene, then copy the `#cam=` part of the URL. |
 
 ---
 
@@ -174,7 +107,7 @@ Each stage below lists what it does and how the data is prepared for the browser
 
 ### 4. Startup and streaming (`gs-rt.js`)
 
-- **GPU check first.** Asks for a WebGPU adapter before any download. If there is none, or it is the software SwiftShader adapter, the page shows the per-OS instructions above and stops.
+- **GPU check first.** Asks for a WebGPU adapter before any download. If there is none, or it is the software SwiftShader adapter, the page shows per-OS instructions (see [Turning on WebGPU](#turning-on-webgpu)) and stops.
 - **Dataset.** Reads `datasets.json` (default dataset, initial camera) and then the dataset's `manifest.json`.
 - **One GPU device.** A single WebGPU device is shared by the decoder and the renderer, so decoded frames never leave the GPU.
 - **Clip by clip.** Downloads one clip at a time. The base and decode MLPs are downloaded once and reused for every clip.
@@ -272,3 +205,28 @@ the ClipGStream authors. If you use the method, please cite the paper:
       url={https://arxiv.org/abs/2604.13746},
 }
 ```
+
+---
+
+## Run locally
+
+```bash
+git clone https://github.com/TheCrappyActionFigureMaster/clipgstream-viewer
+cd clipgstream-viewer
+git clone --depth 1 -b demo-data https://github.com/TheCrappyActionFigureMaster/clipgstream-viewer data
+rm -rf data/.git
+python -m http.server 8080     # any static file server works
+# open http://localhost:8080/
+```
+
+Datasets are listed in `datasets.json`. With `python -m http.server`, any extra folder under `data/` is listed too. Each entry has these fields:
+
+```text
+{"name", "url", "size_mb", "fps", "default", "camera": [az, el, radius, cx, cy, cz]}
+```
+
+| Field | Meaning |
+|---|---|
+| `size_mb` | Size shown in the picker |
+| `fps` | Default playback rate |
+| `camera` | Initial view. Frame the scene, then copy the `#cam=` part of the URL. |
