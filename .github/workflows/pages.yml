@@ -35,9 +35,9 @@ jobs:
           path: site/data
       - name: Remove git metadata
         run: rm -rf site/.git site/data/.git site/.github
+      # Pages must be enabled once by hand (Settings → Pages → Source: GitHub Actions);
+      # the workflow token is not allowed to create the Pages site.
       - uses: actions/configure-pages@v5
-        with:
-          enablement: true
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site
