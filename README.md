@@ -133,6 +133,21 @@ data/<name>/
 
 ---
 
+## Run locally
+
+```bash
+git clone https://github.com/TheCrappyActionFigureMaster/clipgstream-viewer
+cd clipgstream-viewer
+git clone --depth 1 -b demo-data https://github.com/TheCrappyActionFigureMaster/clipgstream-viewer data
+rm -rf data/.git
+python -m http.server 8080     # any static file server works
+# open http://localhost:8080/
+```
+
+Datasets are listed in `datasets.json` (`name`, `url`, `size_mb`, `fps`, `default`, `camera`); copy `camera` from the `#cam=` part of the URL after framing the scene.
+
+---
+
 ## License
 
 - **Viewer code:** [Apache License 2.0](LICENSE).
@@ -151,18 +166,3 @@ Independent viewer, not affiliated with the ClipGStream authors. If you use the 
       url={https://arxiv.org/abs/2604.13746},
 }
 ```
-
----
-
-## Run locally
-
-```bash
-git clone https://github.com/TheCrappyActionFigureMaster/clipgstream-viewer
-cd clipgstream-viewer
-git clone --depth 1 -b demo-data https://github.com/TheCrappyActionFigureMaster/clipgstream-viewer data
-rm -rf data/.git
-python -m http.server 8080     # any static file server works
-# open http://localhost:8080/
-```
-
-Datasets are listed in `datasets.json` (`name`, `url`, `size_mb`, `fps`, `default`, `camera`); copy `camera` from the `#cam=` part of the URL after framing the scene.
