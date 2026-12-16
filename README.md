@@ -4,6 +4,12 @@ A zero-dependency, **all-WebGPU** real-time player for dynamic 4D Gaussian Splat
 [ClipGStream](https://github.com/liangjie1999/ClipGStream) (CVPR 2026). Neural decoding, depth sorting and
 rasterization all run on the GPU — decoded Gaussians never leave it. No WASM, no third-party libraries.
 
+<p align="center">
+  <a href="https://thecrappyactionfiguremaster.github.io/clipgstream-viewer/">
+    <img src="assets/preview.webp" width="800" alt="KF (Kung Fu) demo: 60 frames rendered by this viewer">
+  </a>
+</p>
+
 **▶ [Live demo](https://thecrappyactionfiguremaster.github.io/clipgstream-viewer/)** — 170-frame Kung Fu sequence, 262 MB, starts playing after the first decoded frame.
 
 ---

@@ -13,4 +13,5 @@
 !/renderer.js
 !/datasets.json
 !/tools/
+!/assets/
 __pycache__/
