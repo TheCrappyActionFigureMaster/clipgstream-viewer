@@ -10,7 +10,10 @@
 !/gs-rt.html
 !/gs-rt.js
 !/decoder.js
+!/baked.js
 !/renderer.js
+!/renderer-gl.js
+!/sorter.js
 !/datasets.json
 !/tools/
 !/assets/

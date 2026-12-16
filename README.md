@@ -1,8 +1,7 @@
 # ClipGStream WebGPU Viewer
 
-A zero-dependency, **all-WebGPU** real-time player for dynamic 4D Gaussian Splatting reconstructions from
-[ClipGStream](https://github.com/liangjie1999/ClipGStream) (CVPR 2026). Neural decoding, depth sorting and
-rasterization all run on the GPU — decoded Gaussians never leave it. No WASM, no third-party libraries.
+A zero-dependency, real-time web player for dynamic 4D Gaussian Splatting reconstructions from
+[ClipGStream](https://github.com/liangjie1999/ClipGStream) (CVPR 2026). No WASM, no third-party libraries.
 
 <p align="center">
   <a href="https://thecrappyactionfiguremaster.github.io/clipgstream-viewer/">
@@ -10,11 +9,23 @@ rasterization all run on the GPU — decoded Gaussians never leave it. No WASM, 
   </a>
 </p>
 
-**▶ [Live demo](https://thecrappyactionfiguremaster.github.io/clipgstream-viewer/)** — 170-frame Kung Fu sequence, 262 MB, starts playing after the first decoded frame.
+**▶ Live demo** — 170-frame Kung Fu sequence, in two versions:
+
+| | [WebGL2](https://thecrappyactionfiguremaster.github.io/clipgstream-viewer/) (default) | [WebGPU](https://thecrappyactionfiguremaster.github.io/clipgstream-viewer/?data=./data/KF_demo) |
+|---|---|---|
+| Data | pre-decoded Gaussians | native ClipGStream model |
+| Neural decoding | done offline | live, on the GPU |
+| Depth sorting | CPU (Web Worker) | GPU |
+| Download | 137 MB | 262 MB |
+| GPU memory | ~0.14 GB | ~5 GB |
+
+The [Pipeline](#pipeline) below describes the WebGPU version; the WebGL2 version is [a separate section](#webgl2-version-pre-decoded).
 
 ---
 
 ## Turning on WebGPU
+
+Only the WebGPU version needs this.
 
 <details open>
 <summary><b>Windows</b> — Chrome / Edge 113+</summary>
@@ -101,7 +112,8 @@ rasterization all run on the GPU — decoded Gaussians never leave it. No WASM, 
 
 ### 6. Rendering (`renderer.js`)
 
-- **Sort** — depth quantised into 65,536 bins; GPU counting sort, back to front.
+- **Cull** — Gaussians outside near/far or off-screen are skipped.
+- **Sort** — depth quantised into 65,536 bins; GPU counting sort with a parallel prefix sum, back to front.
 - **Project** — EWA: Σ = R·diag(s²)·Rᵀ → camera space → Jacobian → 2D covariance (+0.3 px² anti-aliasing).
 - **Draw** — one instanced quad per Gaussian; α = opacity · exp(−½ r²); premultiplied blending.
 
@@ -109,11 +121,27 @@ rasterization all run on the GPU — decoded Gaussians never leave it. No WASM, 
 
 - Plays from the decoded GPU buffers at the chosen fps; seekable.
 - **Crossfade** at clip boundaries in image space (`?fade=N`, default 1).
+- **Redraw** only when the frame or the view changes.
 - **Memory limit** — stops loading cleanly and loops what is loaded.
 
 ---
 
+## WebGL2 version (pre-decoded)
+
+Not the native ClipGStream format: the networks are evaluated offline and only the resulting Gaussians are shipped.
+
+- **Baking** (offline, CUDA; not in this repo) — every frame is decoded, then each Gaussian is stored once for the whole sequence, once per clip, or per frame, depending on how visibly it changes. Nearly invisible Gaussians are dropped.
+- **Record** — 16 bytes: position 3 × 16 bit (asinh-warped), scale 3 × 8, rotation 23, colour + opacity 4 × 8.
+- **Quality** — 44.5 dB mean PSNR against the live decode (1,020 rendered images; minimum 36.0 dB).
+- **Loading** (`baked.js`) — all records in one integer texture; a frame is three ranges of it, so it needs no memory of its own.
+- **Sorting** (`sorter.js`) — counting sort in a Web Worker. The sorted lists of still Gaussians are reused until the camera moves; each frame sorts and merges only its moving part.
+- **Drawing** (`renderer-gl.js`) — same projection, blending and crossfade as the WebGPU renderer.
+
+---
+
 ## Data layout
+
+**WebGPU version**
 
 ```
 data/<name>/
@@ -131,6 +159,16 @@ data/<name>/
 
 `manifest.json` tells the viewer which clips exist, where they are and the network sizes.
 
+**WebGL2 version**
+
+```
+data/<name>/
+  manifest.json          # record counts, quantisation ranges
+  global.bin             # Gaussians shared by all frames
+  clip000.bin ...        # per clip: its still Gaussians, then the moving ones frame by frame
+  LICENSE
+```
+
 ---
 
 ## Run locally
@@ -144,14 +182,14 @@ python -m http.server 8080     # any static file server works
 # open http://localhost:8080/
 ```
 
-Datasets are listed in `datasets.json` (`name`, `url`, `size_mb`, `fps`, `default`, `camera`); copy `camera` from the `#cam=` part of the URL after framing the scene.
+Datasets are listed in `datasets.json` (`name`, `url`, `renderer`, `size_mb`, `fps`, `default`, `link`, `camera`); copy `camera` from the `#cam=` part of the URL after framing the scene.
 
 ---
 
 ## License
 
 - **Viewer code:** [Apache License 2.0](LICENSE).
-- **Demo data** (`demo-data` branch, `data/KF_demo/`): [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/). Non-commercial use only, with attribution.
+- **Demo data** (`demo-data` branch, `data/KF_demo/` and `data/KF_baked/`): [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/). Non-commercial use only, with attribution.
 
 Independent viewer, not affiliated with the ClipGStream authors. If you use the method, please cite:
 

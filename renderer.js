@@ -5,56 +5,107 @@
 // 高斯記錄 = 17 floats（ply-ready）：[0..2]xyz [6..8]f_dc [9]opacity_logit [10..12]scale_log [13..16]quat(w,x,y,z)
 const BINS = 65536;
 
-// 高斯記錄存取器：f32 = array<f32>（17/顆）；f16 = array<u32>（9/顆，unpack2x16float）
-const ACC = (f16) => f16
-  ? `@group(0) @binding(1) var<storage, read> gauss: array<u32>;
-fn gf(g:u32,k:u32)->f32 { let u=gauss[g*9u+(k>>1u)]; let p=unpack2x16float(u); return select(p.x, p.y, (k&1u)==1u); }`
-  : `@group(0) @binding(1) var<storage, read> gauss: array<f32>;
-fn gf(g:u32,k:u32)->f32 { return gauss[g*17u+k]; }`;
+// Uniforms shared by every shader. rng / qc / qlo / qsz are only used by the baked format.
+const CAM = `struct Cam { view:mat4x4<f32>, proj:mat4x4<f32>, campos:vec4<f32>, vp:vec4<f32>, nf:vec4<f32>, cnt:vec4<u32>,
+  rng:vec4<u32>, qc:vec4<f32>, qlo:vec4<f32>, qsz:vec4<f32> };
+@group(0) @binding(0) var<uniform> cam: Cam;`;
 
-const depthWGSL = (f16) => `
-struct Cam { view:mat4x4<f32>, proj:mat4x4<f32>, campos:vec4<f32>, vp:vec4<f32>, nf:vec4<f32>, cnt:vec4<u32> };
-@group(0) @binding(0) var<uniform> cam: Cam;
-${ACC(f16)}
+// Record accessors, one set per frame format: gPos / gScale / gQuat (w,x,y,z) / gCol (rgb, opacity)
+const ACC_F = (gf) => `${gf}
+fn gPos(g:u32)->vec3<f32> { return vec3<f32>(gf(g,0u), gf(g,1u), gf(g,2u)); }
+fn gScale(g:u32)->vec3<f32> { return exp(vec3<f32>(gf(g,10u), gf(g,11u), gf(g,12u))); }
+fn gQuat(g:u32)->vec4<f32> { return normalize(vec4<f32>(gf(g,13u), gf(g,14u), gf(g,15u), gf(g,16u))); }
+fn gCol(g:u32)->vec4<f32> { return vec4<f32>(vec3<f32>(gf(g,6u), gf(g,7u), gf(g,8u)) * 0.28209479177387814 + 0.5, 1.0/(1.0+exp(-gf(g,9u)))); }`;
+const ACC = {
+  // f32: 17 floats per Gaussian; f16: 9 u32 per Gaussian
+  f32: ACC_F(`@group(0) @binding(1) var<storage, read> gauss: array<f32>;
+fn gf(g:u32,k:u32)->f32 { return gauss[g*17u+k]; }`),
+  f16: ACC_F(`@group(0) @binding(1) var<storage, read> gauss: array<u32>;
+fn gf(g:u32,k:u32)->f32 { let u=gauss[g*9u+(k>>1u)]; let p=unpack2x16float(u); return select(p.x, p.y, (k&1u)==1u); }`),
+  // baked16 (scripts/bake_web_demo.py): [x16 y16] [z16 sx8 sy8] [sz8 quat 2+7+7+7] [r8 g8 b8 a8]
+  // rng = (global count, clip-static offset, clip-static count, frame offset)
+  baked: `@group(0) @binding(1) var<storage, read> gauss: array<vec4<u32>>;
+fn gIdx(g:u32)->u32 {
+  if (g < cam.rng.x) { return g; }
+  let k = g - cam.rng.x;
+  if (k < cam.rng.z) { return cam.rng.y + k; }
+  return cam.rng.w + (k - cam.rng.z);
+}
+fn gPos(g:u32)->vec3<f32> { let w=gauss[gIdx(g)];
+  let u=vec3<f32>(vec3<u32>(w.x&0xffffu, w.x>>16u, w.y&0xffffu))/65535.0;
+  return sinh(cam.qlo.xyz + u*cam.qsz.xyz)*cam.qc.w + cam.qc.xyz; }
+fn gScale(g:u32)->vec3<f32> { let w=gauss[gIdx(g)];
+  return exp(vec3<f32>(vec3<u32>((w.y>>16u)&0xffu, w.y>>24u, w.z&0xffu))/255.0*cam.qsz.w + cam.qlo.w); }
+fn gQuat(g:u32)->vec4<f32> { let q=gauss[gIdx(g)].z>>8u;
+  let r=(vec3<f32>(vec3<u32>((q>>2u)&127u, (q>>9u)&127u, (q>>16u)&127u))/127.0*2.0-1.0)*0.70710678;
+  let m=sqrt(max(0.0, 1.0-dot(r,r)));
+  switch (q&3u) { case 0u: { return vec4<f32>(m,r.x,r.y,r.z); } case 1u: { return vec4<f32>(r.x,m,r.y,r.z); }
+    case 2u: { return vec4<f32>(r.x,r.y,m,r.z); } default: { return vec4<f32>(r.x,r.y,r.z,m); } } }
+fn gCol(g:u32)->vec4<f32> { return unpack4x8unorm(gauss[gIdx(g)].w); }`,
+};
+const fmtOf = (l) => l.fmt || (l.f16 ? 'f16' : 'f32');
+
+const depthWGSL = (fmt) => `
+${CAM}
+${ACC[fmt]}
 @group(0) @binding(2) var<storage, read_write> keys: array<u32>;
 @group(0) @binding(3) var<storage, read_write> hist: array<atomic<u32>>;
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let i = gid.x; if (i >= cam.cnt.x) { return; }
-  let vz = (cam.view * vec4<f32>(gf(i,0u), gf(i,1u), gf(i,2u), 1.0)).z;  // 相機空間 z（看向 -z）
-  let depth = -vz;
+  let t = cam.view * vec4<f32>(gPos(i), 1.0);   // camera space, looking down -z
+  let depth = -t.z;
+  // Skip what cannot touch the screen: outside near/far, or further off-screen than its largest possible splat.
+  if (depth < cam.nf.x || depth > cam.nf.y) { keys[i] = 0xffffffffu; return; }
+  let s = gScale(i); let f = vec2<f32>(cam.proj[0][0], cam.proj[1][1]);
+  let k = t.xy / depth;                          // splat σ in pixels ≤ σ_world · focal · |J| + dilation
+  let sigma = max(s.x, max(s.y, s.z)) / depth * sqrt(1.0 + dot(k, k)) * max(f.x*cam.vp.x, f.y*cam.vp.y) * 0.5 + 0.55;
+  let ext = min(2.8285 * sigma, 2048.0) * 2.0 * 1.4143 / cam.vp.xy;
+  if (any(abs(k * f) > vec2<f32>(1.0) + ext)) { keys[i] = 0xffffffffu; return; }
   let tk = clamp((depth - cam.nf.x) / (cam.nf.y - cam.nf.x), 0.0, 1.0);
   let key = 65535u - u32(tk * 65535.0);   // 遠的 key 小 → 升序 = 遠到近
   keys[i] = key;
   atomicAdd(&hist[key], 1u);
 }`;
 
+// Exclusive prefix sum of the histogram in three parallel passes over 256 blocks of 256 bins:
+// block-local sums → sums of the blocks → add each block's start. Also writes the drawIndirect arguments.
 const WGSL_SCAN = `
 @group(0) @binding(0) var<storage, read> hist: array<u32>;
 @group(0) @binding(1) var<storage, read_write> offs: array<u32>;
+@group(0) @binding(2) var<storage, read_write> args: array<u32>;
+@group(0) @binding(3) var<storage, read_write> blocks: array<u32>;
 @compute @workgroup_size(1)
-fn main() {
+fn local(@builtin(workgroup_id) w: vec3<u32>) {
+  var acc = 0u; let b = w.x * 256u;
+  for (var k=0u; k<256u; k=k+1u) { offs[b+k] = acc; acc = acc + hist[b+k]; }
+  blocks[w.x] = acc;
+}
+@compute @workgroup_size(1)
+fn total() {
   var acc = 0u;
-  for (var k=0u; k<${BINS}u; k=k+1u) { offs[k] = acc; acc = acc + hist[k]; }
-}`;
+  for (var k=0u; k<256u; k=k+1u) { let n = blocks[k]; blocks[k] = acc; acc = acc + n; }
+  args[0] = 4u; args[1] = acc; args[2] = 0u; args[3] = 0u;
+}
+@compute @workgroup_size(256)
+fn add(@builtin(global_invocation_id) g: vec3<u32>) { offs[g.x] = offs[g.x] + blocks[g.x >> 8u]; }`;
 
 const WGSL_SCATTER = `
-struct Cam { view:mat4x4<f32>, proj:mat4x4<f32>, campos:vec4<f32>, vp:vec4<f32>, nf:vec4<f32>, cnt:vec4<u32> };
-@group(0) @binding(0) var<uniform> cam: Cam;
+${CAM}
 @group(0) @binding(1) var<storage, read> keys: array<u32>;
 @group(0) @binding(2) var<storage, read_write> offs: array<atomic<u32>>;
 @group(0) @binding(3) var<storage, read_write> sortedIdx: array<u32>;
 @compute @workgroup_size(256)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let i = gid.x; if (i >= cam.cnt.x) { return; }
+  if (keys[i] == 0xffffffffu) { return; }        // culled
   let pos = atomicAdd(&offs[keys[i]], 1u);
   sortedIdx[pos] = i;
 }`;
 
-const renderWGSL = (f16) => `
-struct Cam { view:mat4x4<f32>, proj:mat4x4<f32>, campos:vec4<f32>, vp:vec4<f32>, nf:vec4<f32>, cnt:vec4<u32> };
-@group(0) @binding(0) var<uniform> cam: Cam;
-${ACC(f16)}
+const renderWGSL = (fmt) => `
+${CAM}
+${ACC[fmt]}
 @group(0) @binding(2) var<storage, read> sortedIdx: array<u32>;
 
 struct VOut { @builtin(position) pos: vec4<f32>, @location(0) col: vec4<f32>, @location(1) xy: vec2<f32> };
@@ -70,11 +121,10 @@ fn quatMat(q: vec4<f32>) -> mat3x3<f32> {
 @vertex
 fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut {
   let gi = sortedIdx[ii];
-  let center = vec3<f32>(gf(gi,0u), gf(gi,1u), gf(gi,2u));
-  let scale = exp(vec3<f32>(gf(gi,10u), gf(gi,11u), gf(gi,12u)));
-  let q = normalize(vec4<f32>(gf(gi,13u), gf(gi,14u), gf(gi,15u), gf(gi,16u)));
-  let opacity = 1.0/(1.0+exp(-gf(gi,9u)));
-  let rgb = vec3<f32>(gf(gi,6u), gf(gi,7u), gf(gi,8u)) * 0.28209479177387814 + 0.5;
+  let center = gPos(gi);
+  let scale = gScale(gi);
+  let q = gQuat(gi);
+  let rgba = gCol(gi);
 
   // 標準 EWA：Σ_world = R·diag(s²)·Rᵀ → Σ_cam = Rv·Σ·Rvᵀ → Σ_2d = J·Σ_cam·Jᵀ
   let R = quatMat(q);
@@ -111,7 +161,7 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
   let offset = (corner.x*majorAxis + corner.y*minorAxis) / cam.vp.xy * 2.0;
   var o: VOut;
   o.pos = vec4<f32>(clip.xy/clip.w + offset, clip.z/clip.w, 1.0);
-  o.col = vec4<f32>(rgb, opacity);
+  o.col = rgba;
   o.xy = corner;
   return o;
 }
@@ -149,23 +199,30 @@ export function createRenderer(device, canvas, maxCount) {
   const sortedIdx = device.createBuffer({ size: maxCount * 4, usage: ST });
   const hist = device.createBuffer({ size: BINS * 4, usage: ST | CD | GPUBufferUsage.COPY_SRC });
   const offs = device.createBuffer({ size: BINS * 4, usage: ST | CD });
-  const CAMSZ = 192; // view(64)+proj(64)+campos+vp+nf+cnt(4×16)
+  const drawArgs = device.createBuffer({ size: 16, usage: ST | GPUBufferUsage.INDIRECT });
+  const CAMSZ = 256; // view(64)+proj(64)+campos+vp+nf+cnt+rng+qc+qlo+qsz(8×16)
   const cam = device.createBuffer({ size: CAMSZ, usage: GPUBufferUsage.UNIFORM | CD });
 
   const mkPipe = (code, ep) => device.createComputePipeline({ layout: 'auto', compute: { module: device.createShaderModule({ code }), entryPoint: ep || 'main' } });
-  const pScan = mkPipe(WGSL_SCAN), pScatter = mkPipe(WGSL_SCATTER);
-  // f32 / f16 各一組 depth + render pipeline
-  const pDepthF = { false: mkPipe(depthWGSL(false)), true: mkPipe(depthWGSL(true)) };
-  const mkRender = (f16) => { const m = device.createShaderModule({ code: renderWGSL(f16) }); return device.createRenderPipeline({ layout: 'auto',
+  const pScatter = mkPipe(WGSL_SCATTER);
+  const scanModule = device.createShaderModule({ code: WGSL_SCAN });
+  const scanLayout = device.createBindGroupLayout({ entries: ['read-only-storage', 'storage', 'storage', 'storage']
+    .map((type, binding) => ({ binding, visibility: GPUShaderStage.COMPUTE, buffer: { type } })) });
+  const scanPasses = [['local', 256], ['total', 1], ['add', BINS / 256]].map(([entryPoint, groups]) => ({ groups,
+    pipe: device.createComputePipeline({ layout: device.createPipelineLayout({ bindGroupLayouts: [scanLayout] }), compute: { module: scanModule, entryPoint } }) }));
+  const blocks = device.createBuffer({ size: 256 * 4, usage: ST });
+  // one depth + render pipeline per frame format, compiled on first use
+  const pDepthF = {}, pRenderF = {};
+  const mkRender = (fmt) => { const m = device.createShaderModule({ code: renderWGSL(fmt) }); return device.createRenderPipeline({ layout: 'auto',
     vertex: { module: m, entryPoint: 'vs' },
     fragment: { module: m, entryPoint: 'fs', targets: [{ format, blend: {
       color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' },
       alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha', operation: 'add' } } }] },
     primitive: { topology: 'triangle-strip' } }); };
-  const pRenderF = { false: mkRender(false), true: mkRender(true) };
+  function ensurePipes(fmt) { if (!pDepthF[fmt]) { pDepthF[fmt] = mkPipe(depthWGSL(fmt)); pRenderF[fmt] = mkRender(fmt); } }
 
-  const bgScan = device.createBindGroup({ layout: pScan.getBindGroupLayout(0), entries: [
-    {binding:0,resource:{buffer:hist}},{binding:1,resource:{buffer:offs}}]});
+  const bgScan = device.createBindGroup({ layout: scanLayout, entries: [
+    {binding:0,resource:{buffer:hist}},{binding:1,resource:{buffer:offs}},{binding:2,resource:{buffer:drawArgs}},{binding:3,resource:{buffer:blocks}}]});
 
   // 每個 layer slot 一個 cam uniform（count/fade 不同）+ 對應的 scatter bind group（lazy 建立）
   const camBufs = [cam], scatterBGs = [];
@@ -176,16 +233,17 @@ export function createRenderer(device, canvas, maxCount) {
     return camBufs[i];
   }
   slotCam(0);
-  // (frame buffer, slot, f16) → {d: depth BG, r: render BG}；frame buffer 都是預解碼常駐的，用 WeakMap 快取
+  // (frame buffer, slot, format) → {d: depth BG, r: render BG}；frame buffer 都是預解碼常駐的，用 WeakMap 快取
   const bgCache = new WeakMap();
-  function bgsFor(buffer, f16, slot) {
+  function bgsFor(buffer, fmt, slot) {
     let m = bgCache.get(buffer); if (!m) { m = new Map(); bgCache.set(buffer, m); }
-    const k = slot + '|' + f16; let e = m.get(k);
+    const k = slot + '|' + fmt; let e = m.get(k);
     if (!e) {
+      ensurePipes(fmt);
       const cb = slotCam(slot);
-      e = { d: device.createBindGroup({ layout: pDepthF[f16].getBindGroupLayout(0), entries: [
+      e = { d: device.createBindGroup({ layout: pDepthF[fmt].getBindGroupLayout(0), entries: [
               {binding:0,resource:{buffer:cb}},{binding:1,resource:{buffer}},{binding:2,resource:{buffer:keys}},{binding:3,resource:{buffer:hist}}]}),
-            r: device.createBindGroup({ layout: pRenderF[f16].getBindGroupLayout(0), entries: [
+            r: device.createBindGroup({ layout: pRenderF[fmt].getBindGroupLayout(0), entries: [
               {binding:0,resource:{buffer:cb}},{binding:1,resource:{buffer}},{binding:2,resource:{buffer:sortedIdx}}]}) };
       m.set(k, e);
     }
@@ -211,17 +269,18 @@ export function createRenderer(device, canvas, maxCount) {
 
   // 對單一 layer 錄一輪「排序 + splat」passes，畫進 target
   function encodeLayer(enc, l, i, targetView) {
-    const n = Math.min(l.count, maxCount), f16 = !!l.f16, bg = bgsFor(l.buffer, f16, i);
+    const n = Math.min(l.count, maxCount), fmt = fmtOf(l), bg = bgsFor(l.buffer, fmt, i);
     enc.clearBuffer(hist, 0, BINS * 4);                 // 每層排序前清 histogram（encoder 內有序）
-    let p = enc.beginComputePass(); p.setPipeline(pDepthF[f16]); p.setBindGroup(0, bg.d); p.dispatchWorkgroups(Math.ceil(n/256)); p.end();
-    p = enc.beginComputePass(); p.setPipeline(pScan); p.setBindGroup(0, bgScan); p.dispatchWorkgroups(1); p.end();
+    let p = enc.beginComputePass(); p.setPipeline(pDepthF[fmt]); p.setBindGroup(0, bg.d); p.dispatchWorkgroups(Math.ceil(n/256)); p.end();
+    p = enc.beginComputePass(); p.setBindGroup(0, bgScan);
+    for (const { pipe, groups } of scanPasses) { p.setPipeline(pipe); p.dispatchWorkgroups(groups); } p.end();
     p = enc.beginComputePass(); p.setPipeline(pScatter); p.setBindGroup(0, scatterBGs[i]); p.dispatchWorkgroups(Math.ceil(n/256)); p.end();
     const rp = enc.beginRenderPass({ colorAttachments: [{ view: targetView,
       clearValue: { r:0, g:0, b:0, a:1 }, loadOp: 'clear', storeOp: 'store' }] });
-    rp.setPipeline(pRenderF[f16]); rp.setBindGroup(0, bg.r); rp.draw(4, n); rp.end();
+    rp.setPipeline(pRenderF[fmt]); rp.setBindGroup(0, bg.r); rp.drawIndirect(drawArgs, 0); rp.end();
   }
 
-  // layers: [{buffer, count, f16, fade}]。1 層 → 直接畫上 canvas；
+  // layers: [{buffer, count, f16 | fmt, ranges, quant, fade}]。1 層 → 直接畫上 canvas；
   // 2 層 → 各自完整渲染到離屏紋理，再 mix(texA, texB, t) 合成（t = 第 2 層的 fade）。
   function render(view, proj, campos, near, far, layers) {
     layers = (layers || []).filter(l => l && l.buffer && l.count > 0).slice(0, 2);
@@ -235,6 +294,11 @@ export function createRenderer(device, canvas, maxCount) {
       f32.set([w, h, 0, 0], 36);
       f32.set([near, far, 0, 0], 40);
       new Uint32Array(ab, 44*4, 4).set([Math.min(l.count, maxCount), 0, 0, 0]);
+      if (l.ranges) {   // baked: where this frame's records are, and how to dequantize them
+        const { center, s, lo, hi, logscale } = l.quant;
+        new Uint32Array(ab, 48*4, 4).set(l.ranges);
+        f32.set([...center, s, ...lo, logscale[0], hi[0]-lo[0], hi[1]-lo[1], hi[2]-lo[2], logscale[1]-logscale[0]], 52);
+      }
       device.queue.writeBuffer(slotCam(i), 0, ab);
     });
 
@@ -253,5 +317,13 @@ export function createRenderer(device, canvas, maxCount) {
     device.queue.submit([enc.finish()]);
   }
 
-  return { render };
+  // Storage for a pre-decoded dataset (baked.js)
+  function createStore(manifest) {
+    const size = manifest.count * 16;
+    if (size > device.limits.maxStorageBufferBindingSize) throw new Error('the dataset is too large for this GPU');
+    const buffer = device.createBuffer({ size, usage: ST | CD });
+    return { buffer, write: (off, data) => device.queue.writeBuffer(buffer, off * 16, data) };
+  }
+
+  return { render, createStore };
 }

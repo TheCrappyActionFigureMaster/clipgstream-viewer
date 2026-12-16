@@ -3,6 +3,8 @@
 // the remaining clips stream in the background.
 import { createDecoder, createSharedDevice, setAssetVersion, probeAdapter, fbuf, netStats, setDeviceLostHandler } from './decoder.js';
 import { createRenderer } from './renderer.js';
+import { loadBaked } from './baked.js';
+import { createRendererGL, probeWebGL2 } from './renderer-gl.js';
 
 const params = new URLSearchParams(location.search);
 const KEEP = parseFloat(params.get('keep') || '0.05');
@@ -58,6 +60,11 @@ const OS_HELP = {
     '<code>google-chrome --ignore-gpu-blocklist --enable-features=Vulkan</code><br>' +
     '(NVIDIA: use the proprietary driver).'],
 };
+// Chrome on Windows ignores the page's request for the fast GPU, so laptops often end up on the integrated one.
+const SWITCH_GPU = 'If this computer also has an NVIDIA or AMD GPU: open Windows <i>Settings → System → Display → Graphics</i>, ' +
+  'add your browser, choose <i>Options → High performance</i>, then quit the browser completely and reopen this page. ' +
+  'The bottom-left corner shows which GPU is in use.';
+const onWindows = /Windows/.test(navigator.userAgent);
 function osHelp() {
   const ua = navigator.userAgent;
   const mine = /Windows/.test(ua) ? 'windows' : /Mac OS X|Macintosh/.test(ua) ? 'mac' : /Linux|X11|CrOS/.test(ua) ? 'linux' : null;
@@ -75,6 +82,12 @@ const MSG = {
     'The browser picked a CPU emulation of WebGPU (SwiftShader) instead of your graphics card, so decoding would take minutes per frame.<br><br>' + osHelp()],
 };
 
+MSG['no-gpu'] = ['No GPU available to the browser',
+  'This viewer needs hardware-accelerated <b>WebGL2</b> or <b>WebGPU</b>, but the browser offers neither. ' +
+  'Turn on <i>Settings → System → Use graphics acceleration when available</i>, update the graphics driver, then restart the browser and reload this page.'];
+MSG['needs-webgpu'] = ['Live neural decoding needs WebGPU',
+  'WebGL2 can only play <b>pre-decoded</b> datasets.'];
+const glLost = () => showMessage('The GPU was lost', 'The graphics driver reset WebGL. Reloading often helps.', [{ label: 'Reload', onClick: () => location.reload() }]);
 const trimUrl = (u) => (u || '').replace(/\/+$/, '');
 // ---------- dataset list: datasets.json, falling back to the dev server's directory listing ----------
 async function loadDatasets() {
@@ -98,6 +111,9 @@ async function loadDatasets() {
   return list;
 }
 
+// The default dataset lives at the bare address, the others at ?data=…; #cam (the view) is kept.
+const versionURL = (d) => location.pathname + (d.default ? '' : `?data=${trimUrl(d.url)}`) + location.hash;
+
 function initPicker(list, current) {
   const ds = $('ds'), fr = $('fr'), fpsEl = $('fps'), go = $('go');
   ds.replaceChildren();
@@ -116,7 +132,7 @@ function initPicker(list, current) {
     q.set('data', ds.value);
     if (fr.value.trim()) q.set('gframes', fr.value.trim());
     if (fpsEl.value) q.set('fps', fpsEl.value);
-    for (const k of ['keep', 'fade', 'budget']) if (params.get(k) != null) q.set(k, params.get(k));
+    for (const k of ['keep', 'fade', 'budget', ...(ds.value === current ? ['renderer'] : [])]) if (params.get(k) != null) q.set(k, params.get(k));
     // keep the #cam view only when reloading the same dataset
     location.href = `${location.pathname}?${q}${ds.value === current ? location.hash : ''}`;
   });
@@ -156,14 +172,30 @@ async function main(DATA, probe, entry = {}) {
   if (manifest.title) document.title = `${manifest.title} — ClipGStream WebGPU viewer`;
 
   const canvas = $('c');
-  const dpr = Math.min(devicePixelRatio || 1, 1.5);
-  function resize() { canvas.width = innerWidth * dpr; canvas.height = innerHeight * dpr; }
+  const dpr = Math.min(devicePixelRatio || 1, probe.integrated ? 1 : 1.5);
+  let drawn = '';   // what is on screen; '' = must redraw
+  function resize() {
+    const w = Math.max(1, Math.floor(innerWidth * dpr)), h = Math.max(1, Math.floor(innerHeight * dpr));
+    if (canvas.width === w && canvas.height === h) return;   // setting the size clears the canvas
+    canvas.width = w; canvas.height = h; drawn = '';
+  }
   resize(); addEventListener('resize', resize);
 
-  const device = await createSharedDevice(log, 512 << 20, probe.adapter);
-  const renderer = createRenderer(device, canvas, 5_000_000);
+  const baked = manifest.format === 'baked16';   // pre-decoded Gaussians: no networks to run
+  if (probe.webgl && !baked) {
+    log('This dataset needs WebGPU');
+    showMessage(...MSG['needs-webgpu'], [{ label: 'Use WebGPU', onClick: () => { const q = new URLSearchParams(location.search); q.set('renderer', 'webgpu'); location.href = `${location.pathname}?${q}${location.hash}`; } }]);
+    return;
+  }
+  const device = probe.webgl ? null : await createSharedDevice(log, 512 << 20, probe.adapter);
+  const renderer = probe.webgl
+    ? createRendererGL(canvas, { onLost: glLost, onError: (e) => { log('Error: ' + e.message); console.error(e); } })
+    : createRenderer(device, canvas, baked ? manifest.count : 5_000_000);
 
   // ---- camera framing from the reference anchors (1%..99% percentile box ignores outliers) ----
+  let ctr, size;
+  if (baked) { ctr = [...manifest.box.center]; size = manifest.box.size; }
+  else {
   const firstClip = manifest.clips.find(x => x.id === Math.floor(GFRAMES[0] / CS)) || manifest.clips[0];
   const bref = (firstClip.base && manifest.bases && manifest.bases[firstClip.base]) || manifest.base;
   const apath = bref ? `${DATA}/${bref.dir}/anchor.f32` : `${DATA}/${firstClip.dir}/anchor.f32`;
@@ -175,8 +207,9 @@ async function main(DATA, probe, entry = {}) {
     a.sort();
     mn[d] = a[Math.floor(NA*0.01)]; mx[d] = a[Math.floor(NA*0.99)];
   }
-  const ctr = [(mn[0]+mx[0])/2, (mn[1]+mx[1])/2, (mn[2]+mx[2])/2];
-  const size = Math.max(mx[0]-mn[0], mx[1]-mn[1], mx[2]-mn[2]) || 1;
+  ctr = [(mn[0]+mx[0])/2, (mn[1]+mx[1])/2, (mn[2]+mx[2])/2];
+  size = Math.max(mx[0]-mn[0], mx[1]-mn[1], mx[2]-mn[2]) || 1;
+  }
 
   // ---- frame store (filled progressively) + cross-clip crossfade segments ----
   // Crossfade: a segment is a run of consecutive frames from the same clip. Around each boundary the
@@ -193,7 +226,7 @@ async function main(DATA, probe, entry = {}) {
     segOf = new Int32Array(frames.length);
     segs.forEach((s, si) => { for (let i = s.start; i <= s.end; i++) segOf[i] = si; });
   }
-  const asLayer = (f, fade) => ({ buffer: f.buffer, count: f.count, f16: f.f16, fade });
+  const asLayer = (f, fade) => ({ ...f, fade });
   const segLen = si => segs[si].end - segs[si].start + 1;
   const boundH = (a, b) => Math.min(FADEH, segLen(a) >> 1, segLen(b) >> 1);
   function layersFor(i) {
@@ -221,9 +254,24 @@ async function main(DATA, probe, entry = {}) {
   let loadDone = false, stopReason = '';
   function status(extra = '') {
     const dl = totalBytes ? `${MB(netStats.bytes)} / ${MB(totalBytes)} MB` : `${MB(netStats.bytes)} MB`;
-    log(`Loading… ${dl} · decoded ${frames.length}/${TOTAL} frames${extra ? ' · ' + extra : ''}`);
+    log(`Loading… ${dl} · ${baked ? 'ready' : 'decoded'} ${frames.length}/${TOTAL} frames${extra ? ' · ' + extra : ''}`);
     // half download, half decode (decode trails the download of each clip)
     setProgress(totalBytes ? 0.5 * Math.min(1, netStats.bytes / totalBytes) + 0.5 * frames.length / TOTAL : frames.length / TOTAL);
+  }
+  function finished() {
+    if (!frames.length) throw new Error(stopReason || 'no frames could be decoded');
+    const hint = /memory/.test(stopReason) ? '; try ?budget=GB' : '';
+    const partial = frames.length < TOTAL ? ` (${frames.length}/${TOTAL} frames — ${stopReason || 'some clips missing'}${hint})` : '';
+    log(`${manifest.title || 'ClipGStream'} · ${frames.length} frames${partial}\n` +
+        'drag: orbit · right-drag / shift-drag: pan · wheel / pinch: zoom · space: play/pause');
+  }
+  async function loadAllBaked() {
+    status();
+    try {
+      await loadBaked(manifest, DATA, renderer.createStore(manifest), GFRAMES, (f) => frames.push(f), () => { rebuildSegs(); seek.max = frames.length - 1; status(); });
+    } catch (e) { console.warn('loading failed', e); stopReason = `loading failed: ${e.message}`; }
+    finally { loadDone = true; setProgress(null); }
+    finished();
   }
   async function decodeAll() {
     let bytes = 0, curDec = null, curClip = -1;
@@ -265,11 +313,7 @@ async function main(DATA, probe, entry = {}) {
       loadDone = true;
       setProgress(null);
     }
-    if (!frames.length) throw new Error(stopReason || 'no frames could be decoded');
-    const hint = /memory/.test(stopReason) ? '; try ?budget=GB' : '';
-    const partial = frames.length < TOTAL ? ` (${frames.length}/${TOTAL} frames — ${stopReason || 'some clips missing'}${hint})` : '';
-    log(`${manifest.title || 'ClipGStream'} · ${frames.length} frames${partial}\n` +
-        'drag: orbit · right-drag / shift-drag: pan · wheel / pinch: zoom · space: play/pause');
+    finished();
   }
 
   // ---- orbit camera (up = [0,-1,0]); left drag orbits, right/shift drag pans, wheel/pinch zooms ----
@@ -335,7 +379,7 @@ async function main(DATA, probe, entry = {}) {
   $('ctrl').hidden = false;
 
   let decodeErr = null;
-  decodeAll().catch(e => { decodeErr = e; log('Error: ' + e.message); console.error(e); });
+  (baked ? loadAllBaked() : decodeAll()).catch(e => { decodeErr = e; log('Error: ' + e.message); console.error(e); });
 
   function loop() {
     if (decodeErr) return;
@@ -345,46 +389,87 @@ async function main(DATA, probe, entry = {}) {
         let nxt = cur + 1;
         if (nxt >= frames.length) nxt = loadDone ? 0 : cur;   // still streaming: hold the last decoded frame
         if (nxt === 0 && cur !== 0 && audio && hasAudio) { try { audio.currentTime = 0; audio.play().catch(() => {}); } catch (e) {} }
-        cur = nxt; lastSwap = now;
+        cur = nxt;
+        lastSwap += 1000 / fps();   // keep the average rate: 24 fps on a 60 Hz screen alternates 2 and 3 refreshes
+        if (now - lastSwap > 250) lastSwap = now;   // after a pause or a stall, do not fast-forward
       }
       const fr = frames[cur];
       if (shown !== cur || !loadDone) { shown = cur; seek.value = cur; frmlbl.textContent = `${cur + 1} / ${loadDone ? frames.length : TOTAL}`; }
+      // Redraw only when the frame or the view changed: sorting + blending the same picture again is wasted GPU time.
+      const layers = layersFor(cur);
+      const want = [az, el, radius, ...ctr, ...layers.flatMap(l => [l.gf, l.fade])].join();
+      if (want === drawn && !renderer.dirty) { requestAnimationFrame(loop); return; }
+      drawn = want;
       const eye = [ctr[0] + radius*Math.cos(el)*Math.sin(az), ctr[1] + radius*Math.sin(el), ctr[2] + radius*Math.cos(el)*Math.cos(az)];
       const view = lookAt(eye, ctr, [0, -1, 0]);
       const near = Math.max(0.01, radius - size), far = radius + size;
-      renderer.render(view, perspectiveZO(1.0, canvas.width / canvas.height, near, far), eye, near, far, layersFor(cur));
+      renderer.render(view, perspectiveZO(1.0, canvas.width / canvas.height, near, far), eye, near, far, layers);
     }
     requestAnimationFrame(loop);
   }
   requestAnimationFrame(loop);
 }
 
+// Each dataset names its renderer in datasets.json ("webgl2" or "webgpu"); ?renderer= overrides it.
+// WebGL2 can only play pre-decoded datasets; if it is missing, WebGPU plays them instead.
+async function pickGPU(want) {
+  if (want !== 'webgl2') return probeAdapter();
+  const gl = probeWebGL2();
+  if (gl.ok && !gl.software) return { ...gl, webgl: true };
+  const gpu = await probeAdapter();
+  return gpu.ok && !gpu.software ? gpu : { ok: false, reason: 'no-gpu' };
+}
+
 async function boot() {
-  setDeviceLostHandler((info) => {
-    if (info.reason === 'destroyed') return;
-    showMessage('The GPU device was lost', `The graphics driver reset the WebGPU device (${info.message || info.reason}). This usually means the GPU ran out of memory.<br><br>Try reloading, or limit memory with <code>?budget=2</code>.`,
-      [{ label: 'Reload', onClick: () => location.reload() }]);
-  });
+  let probe = null;
   const list = await loadDatasets();
   const DATA = trimUrl(params.get('data')) || trimUrl((list.find(d => d.default) || list[0] || {}).url);
   initPicker(list, DATA);
+  const entry = list.find(d => trimUrl(d.url) === DATA) || {};
+  // link to the other version of the demo, keeping the current view
+  const other = list.find(d => d.link && d.renderer !== entry.renderer);
+  if (entry.link && other) {
+    const a = $('other'); a.textContent = `Switch to the ${other.link}`; a.hidden = false;
+    a.addEventListener('click', () => { a.href = versionURL(other); });
+    a.href = versionURL(other);
+  }
+  // offered whenever WebGPU fails
+  const light = list.find(d => d.renderer === 'webgl2');
+  const toWebGL2 = () => light && !probe?.webgl ? [{ label: `Use the ${light.link || 'WebGL2 version'}`, onClick: () => { location.href = versionURL(light); } }] : [];
 
-  const probe = await probeAdapter();
+  setDeviceLostHandler((info) => {
+    if (info.reason === 'destroyed') return;
+    const why = probe?.integrated
+      ? 'The browser is using the <b>integrated Intel GPU</b>, whose driver failed.' + (onWindows ? '<br><br>' + SWITCH_GPU : '')
+      : 'The graphics driver reset, for example because it ran out of memory or a frame took too long. Reloading often helps.';
+    showMessage('The GPU device was lost', `${why}<br><br>Driver message: <code>${esc((info.message || info.reason || 'unknown').slice(0, 300))}</code>`,
+      [{ label: 'Reload', onClick: () => location.reload() }, ...toWebGL2()]);
+  });
+
+  probe = await pickGPU(params.get('renderer') || entry.renderer || 'webgpu');
   const gpuEl = $('gpu');
   if (!probe.ok) {
-    gpuEl.textContent = 'GPU: WebGPU unavailable'; gpuEl.style.color = '#f55';
-    log('WebGPU unavailable');
-    showMessage(...MSG[probe.reason]);
+    gpuEl.textContent = 'GPU: unavailable'; gpuEl.style.color = '#f55';
+    log('No usable GPU');
+    showMessage(...MSG[probe.reason], probe.reason === 'no-gpu' ? [] : toWebGL2());
     return;
   }
   const info = probe.info;
-  gpuEl.textContent = `GPU: ${info.vendor || '?'} / ${info.architecture || info.description || info.device || '?'}` + (probe.software ? ' — software emulation!' : '');
+  const gpuName = probe.webgl ? `${probe.name} (WebGL2)` : `${info.vendor || '?'} / ${info.architecture || info.description || info.device || '?'}`;
+  gpuEl.textContent = `GPU: ${gpuName}` + (probe.software ? ' — software emulation!' : '');
   gpuEl.style.color = probe.software ? '#f55' : '#5f5';
+  if (probe.integrated) {
+    gpuEl.textContent += ' — integrated GPU, may be slow'; gpuEl.style.color = '#fc5';
+    if (onWindows) {
+      const b = document.createElement('button'); b.textContent = 'Use my other GPU'; b.className = 'link';
+      b.addEventListener('click', () => showMessage('Switching to the dedicated GPU', SWITCH_GPU, [{ label: 'Close', onClick: () => {} }]));
+      gpuEl.append(' ', b);
+    }
+  }
   if (!DATA) { log('No dataset found. Put an exported dataset under data/ or list it in datasets.json.'); return; }
-  const entry = list.find(d => trimUrl(d.url) === DATA) || {};
   const start = () => main(DATA, probe, entry).catch(e => { log('Error: ' + e.message); console.error(e);
     showMessage('Could not load the dataset', `${esc(e.message)}<br><br>Data URL: <code>${esc(DATA)}</code>`); });
-  if (probe.software) { showMessage(...MSG.software); return; }
+  if (probe.software) { showMessage(...MSG.software, toWebGL2()); return; }
   start();
 }
 boot();

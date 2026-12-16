@@ -41,7 +41,7 @@ export const netStats = { bytes: 0, files: 0 };
 // 跨 clip 共用的檔案（decode MLP、base）以 URL 記憶，只下載一次
 // （遠端主機的 302/no-store 會讓瀏覽器 HTTP 快取失效；同源時也省去重新驗證）。
 const _shared = new Map();
-async function fetchBuf(u) {
+export async function fetchBuf(u) {
   const r = await fetch(bust(u));
   if (!r.ok) throw new Error(`fetch ${u} → HTTP ${r.status}`);
   const b = await r.arrayBuffer();
@@ -226,7 +226,8 @@ export async function probeAdapter() {
   let budgetGB = 8;
   if (vendor.includes('apple') || arch.includes('metal')) budgetGB = (navigator.deviceMemory || 8) / 2;
   else if ((vendor.includes('intel') && !intelArc) || /arm|qualcomm|imagination|mali|adreno/.test(vendor + ' ' + arch) || software) budgetGB = 1.5;
-  return { ok: true, adapter, info, software, budgetGB, reason: null };
+  const integrated = vendor.includes('intel') && !intelArc;
+  return { ok: true, adapter, info, software, budgetGB, integrated, reason: null };
 }
 
 // 建立共用 device（一次），給所有 clip 的 decoder 共用。可傳入 probeAdapter() 拿到的 adapter，避免重複 request。
