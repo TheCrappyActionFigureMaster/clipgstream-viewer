@@ -18,14 +18,24 @@ The demo streams a 170-frame Kung Fu sequence (262 MB) and starts playing as soo
   other integrated GPUs; when it is reached the viewer plays a shorter loop (override with `?budget=GB`).
 - Phones and tablets are not supported.
 
-**Linux + NVIDIA:** Chrome often blocklists the GPU and silently falls back to a software WebGPU
-(SwiftShader), which is thousands of times slower. The viewer detects this and tells you; launch Chrome with
+### Turning on WebGPU
 
-```bash
-google-chrome --ignore-gpu-blocklist --enable-features=Vulkan
-```
+The viewer checks for a hardware WebGPU adapter before downloading anything and shows these steps if it finds none.
 
-and check that `chrome://gpu` shows WebGPU as *Hardware accelerated*.
+- **Windows** — Chrome or Edge 113+ (on by default). Update the graphics driver and keep
+  *Settings → System → Use graphics acceleration when available* on. On laptops with two GPUs, set the browser to
+  *High performance* in Windows *Settings → System → Display → Graphics*. If it still fails, enable
+  `chrome://flags/#ignore-gpu-blocklist` (Edge: `edge://flags`) and restart the browser.
+- **macOS** — Chrome or Edge 113+, or Safari 26 and later (on by default). In older Safari versions enable
+  *Develop → Feature Flags → WebGPU* (turn on the Develop menu in *Settings → Advanced*).
+- **Linux** — Chrome often blocklists the GPU and silently falls back to a software WebGPU (SwiftShader), which is
+  thousands of times slower. Quit Chrome completely and start it with
+
+  ```bash
+  google-chrome --ignore-gpu-blocklist --enable-features=Vulkan
+  ```
+
+  (NVIDIA: use the proprietary driver). `chrome://gpu` should then report WebGPU as *Hardware accelerated*.
 
 ## Controls
 

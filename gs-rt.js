@@ -42,17 +42,37 @@ function showMessage(title, html, buttons = []) {
   }
   box.hidden = false;
 }
-const CHROME_FLAGS = '<code>google-chrome --ignore-gpu-blocklist --enable-features=Vulkan</code>';
+// How to get hardware WebGPU on each desktop OS; the visitor's own OS is listed first.
+const OS_HELP = {
+  windows: ['Windows',
+    'Use <b>Chrome</b> or <b>Edge</b> 113+ (WebGPU is on by default) and update your graphics driver. ' +
+    'Make sure <i>Settings → System → Use graphics acceleration when available</i> is on. ' +
+    'On laptops with two GPUs, set the browser to <i>High performance</i> in Windows <i>Settings → System → Display → Graphics</i>. ' +
+    'If it still fails, enable <code>chrome://flags/#ignore-gpu-blocklist</code> (Edge: <code>edge://flags</code>) and restart the browser.'],
+  mac: ['macOS',
+    'Use <b>Chrome</b> or <b>Edge</b> 113+, or <b>Safari 26</b> or later — WebGPU is on by default in all of them. ' +
+    'In older Safari versions, enable it under <i>Develop → Feature Flags → WebGPU</i> ' +
+    '(turn on the Develop menu in <i>Settings → Advanced</i>).'],
+  linux: ['Linux',
+    'Chrome often blocklists the GPU on Linux. Quit Chrome completely and start it with<br>' +
+    '<code>google-chrome --ignore-gpu-blocklist --enable-features=Vulkan</code><br>' +
+    '(NVIDIA: use the proprietary driver).'],
+};
+function osHelp() {
+  const ua = navigator.userAgent;
+  const mine = /Windows/.test(ua) ? 'windows' : /Mac OS X|Macintosh/.test(ua) ? 'mac' : /Linux|X11|CrOS/.test(ua) ? 'linux' : null;
+  const order = mine ? [mine, ...Object.keys(OS_HELP).filter(k => k !== mine)] : Object.keys(OS_HELP);
+  return '<b>How to turn on WebGPU:</b><ul class="oshelp">' +
+    order.map(k => `<li><b>${OS_HELP[k][0]}</b>${k === mine ? ' <i>(your system)</i>' : ''} — ${OS_HELP[k][1]}</li>`).join('') +
+    '</ul>Then reload this page. Phones and tablets are not supported.';
+}
 const MSG = {
   'no-webgpu': ['WebGPU is not available',
-    'This viewer decodes and renders everything on the GPU with <b>WebGPU</b>, which this browser does not provide.<br><br>' +
-    'Use a recent desktop <b>Chrome</b> or <b>Edge</b> (113+). Newer Safari / Firefox builds may also work.'],
+    'This viewer decodes and renders everything on the GPU with <b>WebGPU</b>, which this browser does not provide.<br><br>' + osHelp()],
   'no-adapter': ['No GPU available to WebGPU',
-    'The browser supports WebGPU but did not return a GPU adapter — the GPU is probably blocklisted.<br><br>' +
-    'Check <code>chrome://gpu</code>. On Linux, launch Chrome with:<br>' + CHROME_FLAGS],
+    'The browser supports WebGPU but did not return a GPU adapter — the GPU is probably blocklisted or hardware acceleration is off.<br><br>' + osHelp()],
   'software': ['WebGPU is running on a software renderer',
-    'The browser picked a CPU emulation of WebGPU (SwiftShader) instead of your graphics card, so decoding would take minutes per frame.<br><br>' +
-    'On Linux + NVIDIA, launch Chrome with:<br>' + CHROME_FLAGS + '<br>then go back to this page.'],
+    'The browser picked a CPU emulation of WebGPU (SwiftShader) instead of your graphics card, so decoding would take minutes per frame.<br><br>' + osHelp()],
 };
 
 const trimUrl = (u) => (u || '').replace(/\/+$/, '');
